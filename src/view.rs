@@ -1,10 +1,10 @@
 //! The chain at a close block as the payout core needs it. Read at one block, so the auditor,
 //! reading the same block later, sees exactly what the signer saw.
 
-use sn46_chain::ChainClient;
+use sn46_chain::{ChainClient, REVEAL_LAG_MAX, first_epoch_from};
 use sn46_payout::summary::{Metagraph, Payee};
 use sn46_types::epoch::{ConsensusMode, Pool, PoolInputs};
-use sn46_types::ids::{Block, Netuid};
+use sn46_types::ids::{Block, Hotkey, Netuid};
 
 use crate::EpochError;
 
@@ -82,29 +82,30 @@ mod tests {
 }
 
 /// The epoch block that paid the row of a claim epoch ending at `claim_end`: the first epoch to
-/// run after it (its pay epoch's end, however late the chain ran it). `None` while it has not
-/// run. Credits are read there and nowhere else (signer Codex pass 1).
+/// run after it, unless `validator`'s reveal of that row landed after that epoch ran (the DO
+/// localnet reveals one block late, 1 Dec), and then the first epoch at or after the reveal.
+/// `None` until that is known: the epoch has not run, or the blocks a reveal may land in are not
+/// all on chain yet. Credits are read there and nowhere else (signer Codex pass 1).
 pub async fn paying_boundary<C: ChainClient>(
     chain: &C,
     netuid: Netuid,
     claim_end: Block,
+    validator: &Hotkey,
 ) -> Result<Option<Block>, EpochError> {
-    let head = chain.head().await?.block;
-    let mut epoch = chain.last_epoch_at(netuid, head).await?;
-    if epoch <= claim_end {
+    let after = Block::new(claim_end.get().saturating_add(1));
+    let Some(first) = first_epoch_from(chain, netuid, after).await? else {
         return Ok(None);
+    };
+    // A plain row (mode B, or commit-reveal off) has no reveal: it paid at the first epoch.
+    if !chain.subnet_at(netuid, first).await?.commit_reveal {
+        return Ok(Some(first));
     }
-    // Walk back to the first epoch after the claim; an outage may have spanned several.
-    for _ in 0..PAYING_WALK_MAX {
-        let before = chain.last_epoch_at(netuid, Block::new(epoch.get().saturating_sub(1))).await?;
-        if before <= claim_end {
-            debug_assert!(epoch > claim_end);
-            return Ok(Some(epoch));
+    let head = chain.head().await?.block.get();
+    let last = first.get().saturating_add(REVEAL_LAG_MAX);
+    for block in first.get()..=last.min(head) {
+        if chain.revealed_row_at(netuid, validator, Block::new(block)).await?.is_some() {
+            return Ok(first_epoch_from(chain, netuid, Block::new(block)).await?);
         }
-        epoch = before;
     }
-    Err(EpochError::Range("the paying boundary is further back than a close walks"))
+    Ok((head >= last).then_some(first))
 }
-
-/// The most epochs walked back to find a paying boundary: about ten days of six-hour epochs.
-pub const PAYING_WALK_MAX: u32 = 40;

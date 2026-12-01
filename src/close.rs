@@ -3,7 +3,7 @@
 use sn46_chain::ChainClient;
 use sn46_payout::summary::{Context, MinerInput};
 use sn46_types::epoch::Watermarks;
-use sn46_types::ids::{EpochId, Netuid, Network, Uid};
+use sn46_types::ids::{EpochId, Hotkey, Netuid, Network, Uid};
 use sn46_types::units::RateCard;
 
 use crate::inputs::miner_inputs;
@@ -20,6 +20,8 @@ pub struct EpochConfig {
     pub burn_uid: Uid,
     /// Customer units one alpha is worth: the price the pool is valued at.
     pub units_per_alpha: u64,
+    /// Our validator hotkey: whose reveal decides which epoch paid a mode A row.
+    pub validator: Hotkey,
 }
 
 /// The facts of one close.
