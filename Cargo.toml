@@ -13,7 +13,7 @@ sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "
 sn46-payout = { git = "ssh://git@github.com/Subnet46/v2-sn46-payout.git", rev = "dae6e2f8b39383c4144d4b7a3d3cba2e6c6f80bf" }
 sn46-chain = { git = "ssh://git@github.com/Subnet46/v2-sn46-chain.git", rev = "8e29033f8b6028d11401c8679f1ee031b5597f4a" }
 # The ledger's schema (`ledger` and `validator` tables) and its epoch watermark.
-sn46-ledger = { git = "ssh://git@github.com/Subnet46/v2-sn46-ledger.git", rev = "7478610b5f7c66c185e5fc314ff78564357c3df2" }
+sn46-ledger = { git = "ssh://git@github.com/Subnet46/v2-sn46-ledger.git", rev = "fea72ab5734007db2ada21de6089a04089d58349" }
 # Typed queries on the ledger's tables (ADR 0015), the same ORM the ledger uses.
 diesel = { version = "2.4", default-features = false, features = ["postgres_backend", "32-column-tables"] }
 diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }

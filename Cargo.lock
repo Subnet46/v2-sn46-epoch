@@ -1418,7 +1418,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3019,7 +3019,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3732,7 +3732,7 @@ dependencies = [
 [[package]]
 name = "sn46-ledger"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-ledger.git?rev=7478610b5f7c66c185e5fc314ff78564357c3df2#7478610b5f7c66c185e5fc314ff78564357c3df2"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-ledger.git?rev=fea72ab5734007db2ada21de6089a04089d58349#fea72ab5734007db2ada21de6089a04089d58349"
 dependencies = [
  "aws-lc-rs",
  "diesel",
@@ -4795,7 +4795,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
