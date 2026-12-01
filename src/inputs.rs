@@ -1,0 +1,137 @@
+//! Settled work folded into what the payout core builds a summary from. Pure: the signer and the
+//! auditor fold the same rows the same way, so their summaries can be compared byte for byte.
+
+use std::collections::BTreeMap;
+
+use sn46_payout::summary::MinerInput;
+use sn46_types::epoch::ModelLine;
+use sn46_types::ids::{Hotkey, Model, RateVersion, Uid};
+use sn46_types::units::{Owed, TokenCounts, Tokens, Units};
+
+use crate::EpochError;
+
+/// One settled attempt that owes a miner, as the ledger journal has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Work {
+    pub hotkey: Hotkey,
+    pub uid: Uid,
+    pub model: Model,
+    pub rate: RateVersion,
+    pub tokens: Tokens,
+    pub owed: Owed,
+}
+
+/// What the previous settlement left a miner with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Balance {
+    pub hotkey: Hotkey,
+    pub uid: Uid,
+    pub carried: Owed,
+}
+
+/// Per miner: the UID it last served under and its sums per (model, rate version).
+type Served = BTreeMap<Hotkey, (Uid, BTreeMap<(Model, RateVersion), Sum>)>;
+
+#[derive(Debug, Default)]
+struct Sum {
+    requests: u64,
+    tokens: TokenCounts,
+    owed: u64,
+}
+
+fn add_tokens(sum: &mut TokenCounts, t: Tokens) -> Option<()> {
+    sum.prompt = sum.prompt.checked_add(t.prompt())?;
+    sum.cached = sum.cached.checked_add(t.cached())?;
+    sum.completion = sum.completion.checked_add(t.completion())?;
+    sum.reasoning = sum.reasoning.checked_add(t.reasoning())?;
+    Some(())
+}
+
+/// One input per miner that served or carries a balance: model lines summed per (model, rate
+/// version), the balance carried in, and the UID it last served under.
+pub fn miner_inputs(work: &[Work], balances: &[Balance]) -> Result<Vec<MinerInput>, EpochError> {
+    let mut lines: Served = BTreeMap::new();
+    for w in work {
+        let entry = lines.entry(w.hotkey).or_insert_with(|| (w.uid, BTreeMap::new()));
+        entry.0 = w.uid;
+        let sum = entry.1.entry((w.model, w.rate)).or_default();
+        sum.requests = sum.requests.checked_add(1).ok_or(EpochError::Range("requests"))?;
+        add_tokens(&mut sum.tokens, w.tokens).ok_or(EpochError::Range("tokens"))?;
+        sum.owed = sum.owed.checked_add(w.owed.units().get()).ok_or(EpochError::Range("owed"))?;
+    }
+    let carried: BTreeMap<Hotkey, Balance> = balances.iter().map(|b| (b.hotkey, *b)).collect();
+    let hotkeys: std::collections::BTreeSet<Hotkey> =
+        lines.keys().chain(carried.keys()).copied().collect();
+    let mut inputs = Vec::with_capacity(hotkeys.len());
+    for hotkey in hotkeys {
+        let balance = carried.get(&hotkey);
+        let served = lines.remove(&hotkey);
+        let last_uid = served.as_ref().map(|(uid, _)| *uid).or(balance.map(|b| b.uid));
+        let models = served.map_or_else(Vec::new, |(_, m)| model_lines(m)).into_iter();
+        let models = models.collect::<Result<Vec<_>, _>>()?;
+        let balance_before = balance.map_or(Owed::ZERO, |b| b.carried);
+        if models.is_empty() && balance_before == Owed::ZERO {
+            continue; // nothing served and nothing carried: no line (summary rule)
+        }
+        inputs.push(MinerInput {
+            hotkey,
+            last_uid: last_uid.ok_or(EpochError::Corrupt("a miner without a UID"))?,
+            balance_before,
+            models,
+        });
+    }
+    debug_assert!(
+        inputs.windows(2).all(|w| w.first().map(|a| a.hotkey) < w.last().map(|b| b.hotkey))
+    );
+    Ok(inputs)
+}
+
+fn model_lines(sums: BTreeMap<(Model, RateVersion), Sum>) -> Vec<Result<ModelLine, EpochError>> {
+    sums.into_iter()
+        .map(|((model, rate), sum)| {
+            let tokens = Tokens::new(sum.tokens).map_err(|_| EpochError::Corrupt("tokens"))?;
+            Ok(ModelLine {
+                model,
+                rate,
+                requests: sum.requests,
+                tokens,
+                owed: Owed::new(Units::new(sum.owed)),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hot(n: u8) -> Hotkey {
+        Hotkey::from_public_key([n; 32])
+    }
+
+    fn work(n: u8, owed: u64) -> Work {
+        Work {
+            hotkey: hot(n),
+            uid: Uid::new(u16::from(n)),
+            model: Model::DeepSeekV41Flash,
+            rate: RateVersion::new(1),
+            tokens: Tokens::uncached(100, 20),
+            owed: Owed::new(Units::new(owed)),
+        }
+    }
+
+    #[test]
+    fn work_is_summed_per_miner_and_rate_and_balances_ride_along() {
+        let balances = [
+            Balance { hotkey: hot(3), uid: Uid::new(3), carried: Owed::new(Units::new(9)) },
+            Balance { hotkey: hot(4), uid: Uid::new(4), carried: Owed::ZERO },
+        ];
+        let inputs = miner_inputs(&[work(3, 5), work(3, 7), work(5, 1)], &balances).unwrap();
+        assert_eq!(inputs.len(), 2, "a zero balance with no work makes no line");
+        let three = inputs.iter().find(|i| i.hotkey == hot(3)).unwrap();
+        assert_eq!(three.balance_before, Owed::new(Units::new(9)));
+        let line = three.models.first().unwrap();
+        assert_eq!((line.requests, line.owed), (2, Owed::new(Units::new(12))));
+        assert_eq!((line.tokens.prompt(), line.tokens.completion()), (200, 40));
+    }
+}

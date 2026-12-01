@@ -1,0 +1,29 @@
+[package]
+name = "sn46-epoch"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "What an epoch close reads, shared by the signer and the auditor: settled work and balances from the ledger, rate cards, and the chain's metagraph and pool at the close block."
+
+[lints]
+workspace = true
+
+[dependencies]
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "3d6db63f33901d00a2947f07bcbf4f98a5347179" }
+sn46-payout = { path = "../sn46-payout" }
+sn46-chain = { path = "../sn46-chain" }
+# The ledger's schema (`ledger` and `validator` tables) and its epoch watermark; a path to the
+# router repo's ledger crate until it is pushed, then a git revision (the pin rewrite).
+sn46-ledger = { path = "../../../../ledger/sn46-router/crates/sn46-ledger" }
+# Typed queries on the ledger's tables (ADR 0015), the same ORM the ledger uses.
+diesel = { version = "2.4", default-features = false, features = ["postgres_backend", "32-column-tables"] }
+diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }
+# Rate cards are stored as the TOML rate files control loads (`ledger.rate_cards.body`).
+toml = "0.9"
+serde = { version = "1", features = ["derive"] }
+# Module-owned error types (STYLE.md).
+thiserror = "2"
+
+[dev-dependencies]
+# The database tests' runtime.
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
