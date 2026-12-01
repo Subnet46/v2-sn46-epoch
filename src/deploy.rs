@@ -51,6 +51,10 @@ pub struct Deployment {
     /// `sn46_chain::ChainChecks`.
     #[serde(default)]
     pub chain_checks: Option<String>,
+    /// Where the primary writes its phase after every tick, for the updater (ADR 0024): it
+    /// switches binaries only while the signer is idle, and judges health from this file.
+    #[serde(default)]
+    pub state_file: Option<String>,
 }
 
 impl Deployment {
