@@ -9,6 +9,7 @@
 //! netuid = 7
 //! burn_uid = 0
 //! units_per_alpha = 1000000000
+//! validator_hotkey = "5..."    # ss58: our validator hotkey, whose row pays
 //! signer_public_key = "<64 hex>"   # ed25519 key that signs summaries
 //! auditor_public_key = "<64 hex>"  # ed25519 key that signs verdicts
 //! key_file = "/etc/sn46/signer.key" # this process's ed25519 seed, 64 hex
@@ -19,7 +20,7 @@
 //! ```
 
 use serde::Deserialize;
-use sn46_types::ids::{Netuid, Network, Uid};
+use sn46_types::ids::{Hotkey, Netuid, Network, Uid};
 
 use crate::EpochError;
 use crate::close::EpochConfig;
@@ -36,6 +37,7 @@ pub struct Deployment {
     pub netuid: u16,
     pub burn_uid: u16,
     pub units_per_alpha: u64,
+    pub validator_hotkey: String,
     pub signer_public_key: String,
     pub auditor_public_key: String,
     pub key_file: String,
@@ -80,6 +82,10 @@ impl Deployment {
             netuid: Netuid::new(self.netuid),
             burn_uid: Uid::new(self.burn_uid),
             units_per_alpha: self.units_per_alpha,
+            validator: self
+                .validator_hotkey
+                .parse::<Hotkey>()
+                .map_err(|_| EpochError::Range("validator_hotkey: an ss58 address"))?,
         })
     }
 }
@@ -121,6 +127,7 @@ network = "local"
 netuid = 7
 burn_uid = 0
 units_per_alpha = 1000
+validator_hotkey = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
 signer_public_key = "00"
 auditor_public_key = "00"
 key_file = "/k"
