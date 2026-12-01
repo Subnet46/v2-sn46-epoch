@@ -15,6 +15,7 @@
 //! hotkey_uri_file = "/etc/sn46/hotkey.uri" # signer and watchdog: the validator hotkey
 //! audit_bin = "/usr/local/bin/sn46-audit"  # signer: the auditor it runs
 //! audit_config = "/etc/sn46/audit.toml"    # signer: the auditor's own file
+//! chain_checks = "strict"      # default; "localnet" only on a test chain, dev builds
 //! ```
 
 use serde::Deserialize;
@@ -44,9 +45,19 @@ pub struct Deployment {
     pub audit_bin: Option<String>,
     #[serde(default)]
     pub audit_config: Option<String>,
+    /// `strict` (the default) or `localnet` (dev builds, test chains only): see
+    /// `sn46_chain::ChainChecks`.
+    #[serde(default)]
+    pub chain_checks: Option<String>,
 }
 
 impl Deployment {
+    /// The chain client's metadata checks this deployment asks for; refuses an unknown name.
+    pub fn chain_checks(&self) -> Result<sn46_chain::ChainChecks, EpochError> {
+        sn46_chain::ChainChecks::parse(self.chain_checks.as_deref())
+            .ok_or(EpochError::Range("chain_checks: strict or localnet"))
+    }
+
     pub fn parse(text: &str) -> Result<Self, EpochError> {
         if text.len() > DEPLOY_FILE_BYTES_MAX {
             return Err(EpochError::Range("deployment file size"));
