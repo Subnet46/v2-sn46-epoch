@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 
 use sn46_payout::summary::MinerInput;
 use sn46_types::epoch::ModelLine;
-use sn46_types::ids::{Hotkey, Model, RateVersion, Uid};
-use sn46_types::units::{Owed, TokenCounts, Tokens, Units};
+use sn46_types::ids::{Hotkey, Model, Provider, RateVersion, Uid};
+use sn46_types::routing::SpeedStep;
+use sn46_types::units::{Owed, RateCard, TokenCounts, Tokens, Units};
 
 use crate::EpochError;
 
@@ -19,6 +20,32 @@ pub struct Work {
     pub rate: RateVersion,
     pub tokens: Tokens,
     pub owed: Owed,
+    /// What the auditor recomputes `owed` from, with the card and the tokens (ADR 0003 addendum).
+    pub provider: Provider,
+    pub speed: Option<SpeedStep>,
+}
+
+/// A settlement whose recorded `owed` is not what its rate card pays for its tokens, provider and
+/// speed step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwedMismatch {
+    /// Its place in the epoch's work, in journal order.
+    pub index: usize,
+    pub recorded: Owed,
+    /// `None` when the ledger holds no card for its model and rate version.
+    pub recomputed: Option<Owed>,
+}
+
+/// The first settlement in `work` whose owed does not follow its card (`RateCard::owed`): the
+/// independent recompute the auditor runs on every record inside the watermarks. Every work row
+/// pays a miner (the ledger read keeps only those), so each must equal its card's figure.
+pub fn owed_mismatch(work: &[Work], rates: &[RateCard]) -> Option<OwedMismatch> {
+    work.iter().enumerate().find_map(|(index, w)| {
+        let card = rates.iter().find(|c| c.model() == w.model && c.version() == w.rate);
+        let recomputed = card.map(|c| c.owed(w.provider, w.speed, w.tokens));
+        debug_assert!(index < work.len());
+        (recomputed != Some(w.owed)).then_some(OwedMismatch { index, recorded: w.owed, recomputed })
+    })
 }
 
 /// What the previous settlement left a miner with.
@@ -117,6 +144,8 @@ mod tests {
             rate: RateVersion::new(1),
             tokens: Tokens::uncached(100, 20),
             owed: Owed::new(Units::new(owed)),
+            provider: Provider::DeepInfra,
+            speed: None,
         }
     }
 
@@ -133,5 +162,42 @@ mod tests {
         let line = three.models.first().unwrap();
         assert_eq!((line.requests, line.owed), (2, Owed::new(Units::new(12))));
         assert_eq!((line.tokens.prompt(), line.tokens.completion()), (200, 40));
+    }
+
+    fn launch_card() -> RateCard {
+        use sn46_types::units::{PerToken, Rate};
+        let rate = |prompt, cached, completion| PerToken { prompt, cached, completion };
+        let costs = [
+            (Provider::DeepInfra, Rate::new(rate(1_400, 40, 4_200)).unwrap()),
+            (Provider::Engy, Rate::new(rate(600, 60, 2_400)).unwrap()),
+        ];
+        let price = Rate::new(rate(3_000, 54, 12_000)).unwrap();
+        RateCard::cost_plus(RateVersion::new(1), Model::DeepSeekV41Flash, price, &costs).unwrap()
+    }
+
+    #[test]
+    fn the_auditor_recomputes_every_owed_from_cost_and_speed() {
+        let card = launch_card();
+        // 100 prompt, 20 output at DeepInfra: 100 x 1_400 + 20 x 4_200 = 224_000 units of cost.
+        let at = |provider, speed, owed| Work { provider, speed, ..work(3, owed) };
+        let good = [
+            at(Provider::DeepInfra, None, 246_400),
+            at(Provider::DeepInfra, Some(SpeedStep::Half), 246_400),
+            at(Provider::DeepInfra, Some(SpeedStep::One), 257_600),
+            at(Provider::DeepInfra, Some(SpeedStep::OneAndAHalf), 268_800),
+            // 100 x 600 + 20 x 2_400 = 108_000 at Engy, + 17.5%.
+            at(Provider::Engy, Some(SpeedStep::OneAndAQuarter), 126_900),
+        ];
+        assert_eq!(owed_mismatch(&good, &[card]), None);
+        // One unit more, the wrong provider's cost, the wrong step, or an unknown card: found.
+        let mut bad = good;
+        bad[2].owed = Owed::new(Units::new(257_601));
+        assert_eq!(owed_mismatch(&bad, &[card]).map(|m| m.index), Some(2));
+        let wrong_provider = [at(Provider::Engy, None, 246_400)];
+        assert!(owed_mismatch(&wrong_provider, &[card]).is_some());
+        let wrong_step = [at(Provider::DeepInfra, Some(SpeedStep::OneAndAHalf), 246_400)];
+        assert!(owed_mismatch(&wrong_step, &[card]).is_some());
+        let unknown = owed_mismatch(&good, &[]).unwrap();
+        assert_eq!((unknown.index, unknown.recomputed), (0, None));
     }
 }
