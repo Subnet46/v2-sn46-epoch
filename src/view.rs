@@ -18,7 +18,9 @@ pub struct ChainView {
     pub tempo: u16,
 }
 
-/// Who holds which UID, with the owner's coldkey marked: the chain burns what those UIDs earn.
+/// Who holds which UID, with the owner's marked: the chain burns what the hotkeys of the owner's
+/// coldkey and the `SubnetOwnerHotkey` earn (`get_owner_hotkeys`), so those are never payees and
+/// one of them holds the burn UID.
 pub fn payout_metagraph(graph: &sn46_chain::Metagraph) -> Result<Metagraph, EpochError> {
     let payees = graph
         .neurons
@@ -26,7 +28,7 @@ pub fn payout_metagraph(graph: &sn46_chain::Metagraph) -> Result<Metagraph, Epoc
         .map(|n| Payee {
             hotkey: n.hotkey,
             uid: n.uid,
-            owner_coldkey: n.coldkey == graph.owner_coldkey,
+            owner_coldkey: n.coldkey == graph.owner_coldkey || graph.is_owner_hotkey(&n.hotkey),
         })
         .collect();
     Ok(Metagraph::new(payees)?)
