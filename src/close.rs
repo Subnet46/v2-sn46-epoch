@@ -6,7 +6,7 @@ use sn46_types::epoch::Watermarks;
 use sn46_types::ids::{EpochId, Hotkey, Netuid, Network, Uid};
 use sn46_types::units::RateCard;
 
-use crate::inputs::miner_inputs;
+use crate::inputs::{Work, miner_inputs};
 use crate::store::Store;
 use crate::view::{ChainView, chain_view};
 use crate::{EpochError, key_of, pay_epoch_of};
@@ -39,6 +39,9 @@ pub struct CloseFacts {
     pub burn_uid: Uid,
     pub rates: Vec<RateCard>,
     pub miners: Vec<MinerInput>,
+    /// The settlements the miners' lines were summed from, in journal order: the auditor
+    /// recomputes each one's owed from its card (`inputs::owed_mismatch`).
+    pub work: Vec<Work>,
 }
 
 impl CloseFacts {
@@ -104,6 +107,7 @@ pub async fn gather<C: ChainClient>(
         burn_uid: config.burn_uid,
         rates: store.rate_cards().await?,
         miners,
+        work,
     };
     debug_assert!(facts.pay.immediately_follows(&facts.claim), "work of N is paid in N+1 (C4)");
     Ok(facts)

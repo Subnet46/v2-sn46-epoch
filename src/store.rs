@@ -413,5 +413,7 @@ fn work_of(bytes: &[u8]) -> Result<Work, EpochError> {
         rate: f.rate_version,
         tokens: f.served.billed().0,
         owed: f.owed,
+        provider: f.provider,
+        speed: f.speed,
     })
 }
