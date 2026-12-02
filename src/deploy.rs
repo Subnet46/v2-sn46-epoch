@@ -4,7 +4,7 @@
 //!
 //! ```toml
 //! ledger_url = "postgres://sn46_validator@127.0.0.1:55432/sn46"
-//! chain_url = "ws://127.0.0.1:80"
+//! chain_url = "ws://127.0.0.1:9944"
 //! network = "local"            # finney | test | local
 //! netuid = 7
 //! burn_uid = 0
