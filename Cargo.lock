@@ -3699,7 +3699,7 @@ dependencies = [
 [[package]]
 name = "sn46-chain"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-chain.git?rev=ecbb7675d800c9dc05df6b71b7545919477d310e#ecbb7675d800c9dc05df6b71b7545919477d310e"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-chain.git?rev=fee30691087a6308b327dedbb6b5344117e33200#fee30691087a6308b327dedbb6b5344117e33200"
 dependencies = [
  "ark-serialize 0.4.2",
  "rand_core 0.6.4",
