@@ -23,6 +23,8 @@ pub struct Work {
     /// What the auditor recomputes `owed` from, with the card and the tokens (ADR 0003 addendum).
     pub provider: Provider,
     pub speed: Option<SpeedStep>,
+    /// The outcome pays the miner (not a miner-side cut); one that does not owes 0.
+    pub pays: bool,
     /// The router's expected cached tokens a reference card pays on (ADR 0027); 0 otherwise.
     pub expected_cached: u64,
 }
@@ -39,12 +41,18 @@ pub struct OwedMismatch {
 }
 
 /// The first settlement in `work` whose owed does not follow its card (`RateCard::owed`): the
-/// independent recompute the auditor runs on every record inside the watermarks. Every work row
-/// pays a miner (the ledger read keeps only those), so each must equal its card's figure.
+/// independent recompute the auditor runs on every miner record inside the watermarks: one whose
+/// outcome pays must equal its card's figure, one that does not must owe 0.
 pub fn owed_mismatch(work: &[Work], rates: &[RateCard]) -> Option<OwedMismatch> {
     work.iter().enumerate().find_map(|(index, w)| {
         let card = rates.iter().find(|c| c.model() == w.model && c.version() == w.rate);
-        let recomputed = card.map(|c| c.owed(w.provider, w.speed, w.tokens, w.expected_cached));
+        let recomputed = card.map(|c| {
+            if w.pays {
+                c.owed(w.provider, w.speed, w.tokens, w.expected_cached)
+            } else {
+                Owed::ZERO
+            }
+        });
         debug_assert!(index < work.len());
         (recomputed != Some(w.owed)).then_some(OwedMismatch { index, recorded: w.owed, recomputed })
     })
@@ -80,7 +88,8 @@ fn add_tokens(sum: &mut TokenCounts, t: Tokens) -> Option<()> {
 /// version), the balance carried in, and the UID it last served under.
 pub fn miner_inputs(work: &[Work], balances: &[Balance]) -> Result<Vec<MinerInput>, EpochError> {
     let mut lines: Served = BTreeMap::new();
-    for w in work {
+    // A record that owes nothing adds no line: the summary is what miners are owed.
+    for w in work.iter().filter(|w| w.owed != Owed::ZERO) {
         let entry = lines.entry(w.hotkey).or_insert_with(|| (w.uid, BTreeMap::new()));
         entry.0 = w.uid;
         let sum = entry.1.entry((w.model, w.rate)).or_default();
@@ -149,6 +158,7 @@ mod tests {
             owed: Owed::new(Units::new(owed)),
             provider: Provider::DeepInfra,
             speed: None,
+            pays: true,
         }
     }
 
@@ -202,6 +212,19 @@ mod tests {
         assert!(owed_mismatch(&wrong_step, &[card]).is_some());
         let unknown = owed_mismatch(&good, &[]).unwrap();
         assert_eq!((unknown.index, unknown.recomputed), (0, None));
+    }
+
+    #[test]
+    fn a_record_that_should_owe_and_says_zero_is_found_and_a_miner_cut_owes_zero() {
+        let card = launch_card();
+        let cut = Work { pays: false, ..work(3, 0) };
+        assert_eq!(owed_mismatch(&[cut], &[card]), None, "a miner-side cut owes nothing");
+        let paid_as_cut = Work { pays: false, ..work(3, 246_400) };
+        assert!(owed_mismatch(&[paid_as_cut], &[card]).is_some());
+        let found = owed_mismatch(&[work(3, 0)], &[card]).unwrap();
+        assert_eq!(found.recomputed, Some(Owed::new(Units::new(246_400))));
+        // Neither adds a line to the summary.
+        assert!(miner_inputs(&[cut, work(3, 0)], &[]).unwrap().is_empty());
     }
 
     #[test]
