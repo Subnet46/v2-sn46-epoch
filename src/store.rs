@@ -415,5 +415,6 @@ fn work_of(bytes: &[u8]) -> Result<Work, EpochError> {
         owed: f.owed,
         provider: f.provider,
         speed: f.speed,
+        expected_cached: f.expected_cached,
     })
 }

@@ -23,6 +23,8 @@ pub struct Work {
     /// What the auditor recomputes `owed` from, with the card and the tokens (ADR 0003 addendum).
     pub provider: Provider,
     pub speed: Option<SpeedStep>,
+    /// The router's expected cached tokens a reference card pays on (ADR 0027); 0 otherwise.
+    pub expected_cached: u64,
 }
 
 /// A settlement whose recorded `owed` is not what its rate card pays for its tokens, provider and
@@ -42,7 +44,7 @@ pub struct OwedMismatch {
 pub fn owed_mismatch(work: &[Work], rates: &[RateCard]) -> Option<OwedMismatch> {
     work.iter().enumerate().find_map(|(index, w)| {
         let card = rates.iter().find(|c| c.model() == w.model && c.version() == w.rate);
-        let recomputed = card.map(|c| c.owed(w.provider, w.speed, w.tokens));
+        let recomputed = card.map(|c| c.owed(w.provider, w.speed, w.tokens, w.expected_cached));
         debug_assert!(index < work.len());
         (recomputed != Some(w.owed)).then_some(OwedMismatch { index, recorded: w.owed, recomputed })
     })
@@ -138,6 +140,7 @@ mod tests {
 
     fn work(n: u8, owed: u64) -> Work {
         Work {
+            expected_cached: 0,
             hotkey: hot(n),
             uid: Uid::new(u16::from(n)),
             model: Model::DeepSeekV41Flash,
@@ -199,5 +202,28 @@ mod tests {
         assert!(owed_mismatch(&wrong_step, &[card]).is_some());
         let unknown = owed_mismatch(&good, &[]).unwrap();
         assert_eq!((unknown.index, unknown.recomputed), (0, None));
+    }
+
+    #[test]
+    fn the_auditor_recomputes_a_reference_owed_from_the_rate_speed_and_expected_cache() {
+        use sn46_types::units::{PerToken, Rate};
+        let rate = |prompt, cached, completion| PerToken { prompt, cached, completion };
+        let price = Rate::new(rate(3_000, 54, 12_000)).unwrap();
+        let costs = [(Provider::DeepInfra, Rate::new(rate(1_400, 40, 4_200)).unwrap())];
+        let reference = Rate::new(rate(1_500, 45, 7_100)).unwrap();
+        let card = RateCard::reference(
+            RateVersion::new(1),
+            Model::DeepSeekV41Flash,
+            price,
+            reference,
+            &costs,
+        )
+        .unwrap();
+        // 100 prompt (60 expected warm), 20 output: (60 x 45 + 40 x 1_500 + 20 x 7_100) x 1.1.
+        let at = |expected_cached, owed| Work { expected_cached, ..work(3, owed) };
+        assert_eq!(owed_mismatch(&[at(60, 225_170)], &[card]), None);
+        // The same owed with no expected cache recorded is found: the basis is all fresh.
+        let found = owed_mismatch(&[at(0, 225_170)], &[card]).unwrap();
+        assert_eq!(found.recomputed, Some(Owed::new(Units::new(321_200))));
     }
 }

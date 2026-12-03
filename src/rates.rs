@@ -20,6 +20,8 @@ struct RateFile {
     payout: Option<PerToken>,
     bonus_min: Option<u64>,
     bonus_max: Option<u64>,
+    /// The reference rate of a reference card (ADR 0027).
+    reference: Option<PerToken>,
     #[serde(default)]
     provider_costs: toml::Table,
 }
@@ -43,6 +45,7 @@ pub fn parse_rate_file(body: &[u8]) -> Result<RateCard, EpochError> {
         price: file.price,
         payout: file.payout,
         bonus,
+        reference: file.reference,
         costs: &costs,
     })
     .map_err(|e| EpochError::Rate(e.to_string()))?;
@@ -107,6 +110,22 @@ fake = { prompt = 1, cached = 1, completion = 1 }
             "bonus_min = 10\npayout = { prompt = 1, cached = 1, completion = 1 }",
         );
         assert!(parse_rate_file(both.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_reference_file_reads_back_with_its_rate_and_costs() {
+        use sn46_types::units::Payout;
+        let text = COST_PLUS.replace(
+            "bonus_max = 20",
+            "bonus_max = 20\nreference = { prompt = 1500, cached = 45, completion = 7100 }",
+        );
+        let card = parse_rate_file(text.as_bytes()).unwrap();
+        let Payout::Reference { rate, costs } = card.payout() else { panic!("not a reference") };
+        assert_eq!((rate.prompt(), rate.cached(), rate.completion()), (1_500, 45, 7_100));
+        assert_eq!(costs.get(Provider::DeepInfra).map(|c| c.prompt()), Some(1_400));
+        // With the largest bonus, 2,600 x 1.2 is above the price of 3,000: refused.
+        let dear = text.replace("prompt = 1500", "prompt = 2600");
+        assert!(parse_rate_file(dear.as_bytes()).is_err());
     }
 
     #[test]
