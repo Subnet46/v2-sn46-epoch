@@ -249,4 +249,41 @@ mod tests {
         let found = owed_mismatch(&[at(0, 225_170)], &[card]).unwrap();
         assert_eq!(found.recomputed, Some(Owed::new(Units::new(321_200))));
     }
+
+    #[test]
+    fn a_miner_serving_four_models_gets_a_line_per_model_each_audited_on_its_own_card() {
+        use sn46_types::units::{PerToken, Rate};
+        let rate = |prompt, cached, completion| PerToken { prompt, cached, completion };
+        let costs = [(Provider::Engy, Rate::new(rate(400, 40, 3_000)).unwrap())];
+        // One reference card per model, versions unique across models (ADR 0028).
+        let cards: Vec<RateCard> = Model::ALL
+            .iter()
+            .zip(1u32..)
+            .map(|(model, n)| {
+                let price = Rate::new(rate(3_000 * u64::from(n), 300, 30_000)).unwrap();
+                let reference = Rate::new(rate(1_000 * u64::from(n), 100, 10_000)).unwrap();
+                RateCard::reference(RateVersion::new(n), *model, price, reference, &costs).unwrap()
+            })
+            .collect();
+        // 100 fresh prompt, 20 output, 10% bonus: (100 x 1_000 n + 20 x 10_000) x 1.1.
+        let mut work: Vec<Work> = Model::ALL
+            .iter()
+            .zip(1u32..)
+            .map(|(model, n)| Work {
+                model: *model,
+                rate: RateVersion::new(n),
+                provider: Provider::Engy,
+                ..work(3, 110_000 * u64::from(n) + 220_000)
+            })
+            .collect();
+        work.reverse(); // the ledger's order is not the summary's
+        assert_eq!(owed_mismatch(&work, &cards), None);
+        let inputs = miner_inputs(&work, &[]).unwrap();
+        let models: Vec<Model> = inputs[0].models.iter().map(|l| l.model).collect();
+        assert_eq!(models, Model::ALL.to_vec(), "one line per model, in code order");
+        // Kimi's work under GLM's version names no card of Kimi's: found, never priced as GLM.
+        let crossed = [Work { rate: RateVersion::new(2), ..work[1] }]; // work is Qwen-first
+        assert_eq!(crossed[0].model, Model::KimiK31Pro);
+        assert_eq!(owed_mismatch(&crossed, &cards).map(|m| m.recomputed), Some(None));
+    }
 }
