@@ -1,9 +1,10 @@
 //! The chain at a close block as the payout core needs it. Read at one block, so the auditor,
 //! reading the same block later, sees exactly what the signer saw.
 
-use sn46_chain::{ChainClient, REVEAL_LAG_MAX, first_epoch_from};
+use sn46_chain::{ChainClient, ClientError, REVEAL_LAG_MAX, first_epoch_from};
+use sn46_payout::credit::{CreditLine, credited_from_emissions};
 use sn46_payout::summary::{Metagraph, Payee};
-use sn46_types::epoch::{ConsensusMode, Pool, PoolInputs};
+use sn46_types::epoch::{AlphaRao, ConsensusMode, EpochSummary, Pool, PoolInputs, WeightRow};
 use sn46_types::ids::{Block, Hotkey, Netuid};
 
 use crate::EpochError;
@@ -17,7 +18,9 @@ pub struct ChainView {
     pub tempo: u16,
 }
 
-/// Who holds which UID, with the owner's coldkey marked: the chain burns what those UIDs earn.
+/// Who holds which UID, with the owner's marked: the chain burns what the hotkeys of the owner's
+/// coldkey and the `SubnetOwnerHotkey` earn (`get_owner_hotkeys`), so those are never payees and
+/// one of them holds the burn UID.
 pub fn payout_metagraph(graph: &sn46_chain::Metagraph) -> Result<Metagraph, EpochError> {
     let payees = graph
         .neurons
@@ -25,7 +28,7 @@ pub fn payout_metagraph(graph: &sn46_chain::Metagraph) -> Result<Metagraph, Epoc
         .map(|n| Payee {
             hotkey: n.hotkey,
             uid: n.uid,
-            owner_coldkey: n.coldkey == graph.owner_coldkey,
+            owner_coldkey: n.coldkey == graph.owner_coldkey || graph.is_owner_hotkey(&n.hotkey),
         })
         .collect();
     Ok(Metagraph::new(payees)?)
@@ -108,4 +111,112 @@ pub async fn paying_boundary<C: ChainClient>(
         }
     }
     Ok((head >= last).then_some(first))
+}
+
+/// What the epoch at `paid_at` credited each of `summary`'s lines, in line order: what it paid
+/// the line's UID as miner incentive (its `IncentiveAlphaEmittedToMiners` event), never the change
+/// of the hotkey's stake, which also holds stake dividends and moved stake (validator issue 14,
+/// ADR 0009 addendum of 2 Dec). The one place the signer's settlement and the auditor's check of it
+/// take credits from.
+///
+/// - A line counts only while its UID was held by its hotkey as the coinbase saw it (it runs in
+///   `on_initialize`, before the block's extrinsics, so in the state of `paid_at - 1`), and that
+///   hotkey is the owner's neither then nor at `paid_at` (the chain burns what the owner's hotkeys
+///   are paid, and may change the owner inside the coinbase): when in doubt, nothing is credited
+///   and the claim carries.
+/// - Under null consensus our row is what pays, and counts only when our UID holds the permit at
+///   `paid_at` (elected in that epoch, which writes it) and the row that paid (revealed in
+///   `paid_at`, a reveal running before the coinbase; else stored at `paid_at - 1`) is the
+///   summary's; otherwise every line is credited 0 and its claim carries. The amounts are the
+///   event's, not a split recomputed from the row: the chain's masks (a re-registered target, a
+///   non-owner's self-weight) move shares and rounding (Codex pass 1), and the event already has
+///   them.
+/// - Under Yuma consensus decides the split; the event is what each UID got.
+pub async fn credits_at<C: ChainClient>(
+    chain: &C,
+    netuid: Netuid,
+    validator: &Hotkey,
+    summary: &EpochSummary,
+    paid_at: Block,
+) -> Result<Vec<(Hotkey, AlphaRao)>, EpochError> {
+    let before = Block::new(paid_at.get().saturating_sub(1));
+    let holders = chain.metagraph_at(netuid, before).await?;
+    let elected = chain.metagraph_at(netuid, paid_at).await?;
+    let emitted = chain.miner_emission_at(netuid, paid_at).await?.ok_or(EpochError::Chain(
+        ClientError::Decode("no miner emission at the paying epoch block"),
+    ))?;
+    // The coinbase may hand the subnet to a new owner before it pays (conviction): a hotkey the
+    // owner holds on either side of the block is taken as burned (Codex pass 2). The hotkey is
+    // looked up by itself, never by the UID it held, which may be someone else's after the block
+    // (Codex pass 3); its coldkey never changes.
+    let burned = |graph: &sn46_chain::Metagraph, n: &sn46_chain::Neuron| {
+        graph.is_owner_hotkey(&n.hotkey) || n.coldkey == graph.owner_coldkey
+    };
+    let lines: Vec<CreditLine> = summary
+        .miners
+        .iter()
+        .map(|line| {
+            let holder = holders.neuron(line.uid).filter(|n| n.hotkey == line.hotkey);
+            let payable = holder.is_some_and(|n| !burned(&holders, n) && !burned(&elected, n));
+            CreditLine { uid: line.uid, payable }
+        })
+        .collect();
+    let paid = match chain.subnet_at(netuid, before).await?.mode {
+        ConsensusMode::Yuma => true,
+        // Our UID as the coinbase saw it (a hotkey swap later in the block moves the hotkey, not
+        // the row that paid), elected in the paying epoch (Codex pass 2).
+        ConsensusMode::Null => match holders.uid_of(validator).and_then(|u| holders.neuron(u)) {
+            Some(us) if elected_ours(&elected, validator, (us.uid, us.coldkey)) => {
+                let ours = us.uid;
+                let row = summary_row(summary)?;
+                our_row_paid(chain, (netuid, paid_at), validator, ours, &row).await?
+            }
+            _ => false,
+        },
+    };
+    let credited =
+        if paid { credited_from_emissions(&emitted, &lines) } else { vec![0; lines.len()] };
+    debug_assert_eq!(credited.len(), summary.miners.len(), "one credit per line");
+    let hotkeys = summary.miners.iter().map(|line| line.hotkey);
+    Ok(hotkeys.zip(credited).map(|(hotkey, rao)| (hotkey, AlphaRao::new(rao))).collect())
+}
+
+/// Whether the epoch at the paying block elected us: the elected UID holds our hotkey; or, after a
+/// hotkey swap later in the block, it is the UID we held before it and still under our coldkey (a
+/// UID pruning that renumbered a stranger onto it would not be). Codex passes 2 and 3.
+fn elected_ours(
+    elected: &sn46_chain::Metagraph,
+    validator: &Hotkey,
+    (ours, coldkey): (sn46_types::ids::Uid, sn46_types::ids::Coldkey),
+) -> bool {
+    let Some(leader) = elected.stake_leader().and_then(|uid| elected.neuron(uid)) else {
+        return false;
+    };
+    leader.hotkey == *validator || (leader.uid == ours && leader.coldkey == coldkey)
+}
+
+/// The summary's row as `Weights` stores it: every line's weight and the burn entry.
+pub fn summary_row(summary: &EpochSummary) -> Result<Vec<(sn46_types::ids::Uid, u16)>, EpochError> {
+    let entries = summary.miners.iter().map(|line| (line.uid, line.weight)).collect();
+    let burn = (summary.burn_uid, summary.burn_weight);
+    let row = WeightRow::for_mode(summary.mode, entries, burn)
+        .map_err(|_| EpochError::Corrupt("a summary whose lines are not a row"))?;
+    Ok(row.stored())
+}
+
+/// Whether `row` is what the epoch at `paid_at` read as ours (our UID `ours`, elected there): a
+/// row our reveal stored in `paid_at` (reveals run before the coinbase), else the row stored at
+/// `paid_at - 1` (the coinbase runs before the block's extrinsics).
+async fn our_row_paid<C: ChainClient>(
+    chain: &C,
+    (netuid, paid_at): (Netuid, Block),
+    validator: &Hotkey,
+    ours: sn46_types::ids::Uid,
+    row: &[(sn46_types::ids::Uid, u16)],
+) -> Result<bool, EpochError> {
+    if let Some(revealed) = chain.revealed_row_at(netuid, validator, paid_at).await? {
+        return Ok(revealed == row);
+    }
+    let before = Block::new(paid_at.get().saturating_sub(1));
+    Ok(chain.weights_at(netuid, ours, before).await? == row)
 }

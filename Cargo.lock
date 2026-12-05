@@ -3699,7 +3699,7 @@ dependencies = [
 [[package]]
 name = "sn46-chain"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-chain.git?rev=3a2c07cd8bdae77a94bfcce318c1d2ce1f221ef8#3a2c07cd8bdae77a94bfcce318c1d2ce1f221ef8"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-chain.git?rev=c095118c51136162ed38b74c99eb09ba50edf8ec#c095118c51136162ed38b74c99eb09ba50edf8ec"
 dependencies = [
  "ark-serialize 0.4.2",
  "rand_core 0.6.4",
@@ -3763,7 +3763,7 @@ dependencies = [
 [[package]]
 name = "sn46-payout"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-payout.git?rev=c76b8c15130d4fec0b5d9a55ddbd03c5947bb0ab#c76b8c15130d4fec0b5d9a55ddbd03c5947bb0ab"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-payout.git?rev=e1f3e0115690c6bfb499dab8bb8feda8c2197acc#e1f3e0115690c6bfb499dab8bb8feda8c2197acc"
 dependencies = [
  "sn46-types",
  "thiserror 2.0.21",
