@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "642184435e48635d69414a83c11fd4ff9a186f50" }
 sn46-payout = { git = "ssh://git@github.com/Subnet46/v2-sn46-payout.git", rev = "e1f3e0115690c6bfb499dab8bb8feda8c2197acc" }
-sn46-chain = { git = "ssh://git@github.com/Subnet46/v2-sn46-chain.git", rev = "b87bec75bec5b9bb1a826deba379406f13540cc8" }
+sn46-chain = { git = "ssh://git@github.com/Subnet46/v2-sn46-chain.git", rev = "52951956f3d90219ef6e5d60d638c251ba4e1e96" }
 # The ledger's schema (`ledger` and `validator` tables) and its epoch watermark.
 sn46-ledger = { git = "ssh://git@github.com/Subnet46/v2-sn46-ledger.git", rev = "ca1a52f74fdd90ac5b5cf6a2f1e245d88a440452" }
 # Typed queries on the ledger's tables (ADR 0015), the same ORM the ledger uses.
