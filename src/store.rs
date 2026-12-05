@@ -136,14 +136,14 @@ impl Store {
         found.map(|(k, seq)| Ok((k, units(seq)?))).transpose()
     }
 
-    /// Every settlement in `(from_seq, to_seq]` that owes a miner, in journal order.
+    /// Every miner settlement in `(from_seq, to_seq]`, in journal order, those that owe nothing
+    /// included: the auditor recomputes each, so a record that should owe and says 0 is found.
     pub async fn work(&self, from_seq: u64, to_seq: u64) -> Result<Vec<Work>, EpochError> {
         debug_assert!(from_seq <= to_seq, "watermarks never run backwards");
         let mut c = self.conn().await?;
         let rows: Vec<Vec<u8>> = settlements::table
             .filter(settlements::ledger_seq.gt(signed(from_seq, "watermark")?))
             .filter(settlements::ledger_seq.le(signed(to_seq, "watermark")?))
-            .filter(settlements::owed.gt(0))
             .filter(settlements::payee_hotkey.is_not_null())
             .order(settlements::ledger_seq.asc())
             .select(settlements::record)
@@ -412,8 +412,10 @@ fn work_of(bytes: &[u8]) -> Result<Work, EpochError> {
         model: f.model,
         rate: f.rate_version,
         tokens: f.served.billed().0,
+        pays: f.served.pays_miner(),
         owed: f.owed,
         provider: f.provider,
         speed: f.speed,
+        expected_cached: f.expected_cached,
     })
 }
