@@ -4,7 +4,7 @@
 //!
 //! ```toml
 //! ledger_url = "postgres://sn46_validator@127.0.0.1:55432/sn46"
-//! chain_url = "ws://127.0.0.1:80"
+//! chain_url = "ws://127.0.0.1:9944"
 //! network = "local"            # finney | test | local
 //! netuid = 7
 //! burn_uid = 0
@@ -33,6 +33,10 @@ pub const DEPLOY_FILE_BYTES_MAX: usize = 16 * 1024;
 pub struct Deployment {
     pub ledger_url: String,
     pub chain_url: String,
+    /// An archive node for chain reads older than the main node keeps (finney's entrypoint
+    /// prunes state after ~256 blocks; a restart or a late settlement needs older blocks).
+    #[serde(default)]
+    pub archive_url: Option<String>,
     pub network: String,
     pub netuid: u16,
     pub burn_uid: u16,
