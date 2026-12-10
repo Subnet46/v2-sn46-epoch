@@ -3699,7 +3699,7 @@ dependencies = [
 [[package]]
 name = "sn46-chain"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-chain.git?rev=16d5b71ecf611d8eb8d1fe9547de7e5701238017#16d5b71ecf611d8eb8d1fe9547de7e5701238017"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-chain.git?rev=5d66e23edf989f6ad6e62c1196a03bcec9118560#5d66e23edf989f6ad6e62c1196a03bcec9118560"
 dependencies = [
  "ark-serialize 0.4.2",
  "futures-util",
