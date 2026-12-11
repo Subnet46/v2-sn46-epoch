@@ -1,6 +1,6 @@
 //! The deployment file every validator process reads (one per process: each has its own ledger
-//! role and its own keys). No provider, endpoint or pricing setting lives here beyond the price
-//! the pool is valued at.
+//! role and its own keys). No provider, endpoint or pricing setting lives here beyond where the
+//! TAO/USD quote the pool is valued at comes from.
 //!
 //! ```toml
 //! ledger_url = "postgres://sn46_validator@127.0.0.1:55432/sn46"
@@ -8,7 +8,8 @@
 //! network = "local"            # finney | test | local
 //! netuid = 7
 //! burn_uid = 0
-//! units_per_alpha = 1000000000
+//! tao_price_url = "https://api.coingecko.com/api/v3/simple/price?ids=bittensor&vs_currencies=usd"
+//! tao_usd_fallback_cents = 15000  # optional: the quote until the first fetch succeeds
 //! validator_hotkey = "5..."    # ss58: our validator hotkey, whose row pays
 //! signer_public_key = "<64 hex>"   # ed25519 key that signs summaries
 //! auditor_public_key = "<64 hex>"  # ed25519 key that signs verdicts
@@ -40,7 +41,14 @@ pub struct Deployment {
     pub network: String,
     pub netuid: u16,
     pub burn_uid: u16,
-    pub units_per_alpha: u64,
+    /// Where the TAO/USD quote comes from (CoinGecko's simple price shape); the default is
+    /// CoinGecko's own. The pool is valued at the chain's moving alpha price times this quote.
+    #[serde(default)]
+    pub tao_price_url: Option<String>,
+    /// The quote, in cents, the signer uses until its first fetch succeeds. None: a close with
+    /// no quote yet fails, and the burn row goes out.
+    #[serde(default)]
+    pub tao_usd_fallback_cents: Option<u64>,
     pub validator_hotkey: String,
     pub signer_public_key: String,
     pub auditor_public_key: String,
@@ -82,14 +90,13 @@ impl Deployment {
             "local" => Network::Local,
             _ => return Err(EpochError::Range("network")),
         };
-        if self.units_per_alpha == 0 {
-            return Err(EpochError::Range("units_per_alpha"));
+        if self.tao_usd_fallback_cents == Some(0) {
+            return Err(EpochError::Range("tao_usd_fallback_cents"));
         }
         Ok(EpochConfig {
             network,
             netuid: Netuid::new(self.netuid),
             burn_uid: Uid::new(self.burn_uid),
-            units_per_alpha: self.units_per_alpha,
             validator: self
                 .validator_hotkey
                 .parse::<Hotkey>()
@@ -134,7 +141,6 @@ chain_url = "ws://127.0.0.1:9944"
 network = "local"
 netuid = 7
 burn_uid = 0
-units_per_alpha = 1000
 validator_hotkey = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
 signer_public_key = "00"
 auditor_public_key = "00"
@@ -143,6 +149,10 @@ key_file = "/k"
         let d = Deployment::parse(text).unwrap();
         assert_eq!(d.epoch_config().unwrap().netuid, Netuid::new(7));
         assert!(Deployment::parse(&format!("{text}\nprovider_url = \"x\"")).is_err());
+        let stale = format!("{text}\nunits_per_alpha = 1000");
+        assert!(Deployment::parse(&stale).is_err(), "the fixed price is gone, not ignored");
+        let zero = format!("{text}\ntao_usd_fallback_cents = 0");
+        assert!(Deployment::parse(&zero).unwrap().epoch_config().is_err());
         let key = [0xab; 32];
         assert_eq!(hex32(&to_hex(&key)).unwrap(), key);
         assert!(hex32("zz").is_err());

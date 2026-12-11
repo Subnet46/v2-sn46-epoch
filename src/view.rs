@@ -9,6 +9,28 @@ use sn46_types::ids::{Block, Hotkey, Netuid};
 
 use crate::EpochError;
 
+/// The price a close values the pool at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolPrice {
+    /// The signer's TAO/USD quote in cents: valued at the chain's moving alpha price in TAO at
+    /// the close block times this quote.
+    TaoUsdCents(u64),
+    /// The auditor's rebuild: the price the summary was signed with, once checked.
+    UnitsPerAlpha(u64),
+}
+
+/// Customer units per alpha for a moving price (I96F32 bits: TAO per alpha times 2^32) and a
+/// TAO/USD quote in cents: `bits x cents x 10^8 / 2^32` (`Units::ONE_USD` is 10^10, a cent 10^8).
+/// `None` when the result is zero or does not fit.
+pub fn units_per_alpha_from(moving_price_bits: u128, tao_usd_cents: u64) -> Option<u64> {
+    let units =
+        moving_price_bits.checked_mul(u128::from(tao_usd_cents))?.checked_mul(UNITS_PER_CENT)?
+            >> 32;
+    u64::try_from(units).ok().filter(|u| *u > 0)
+}
+
+const UNITS_PER_CENT: u128 = 100_000_000;
+
 /// The chain's side of one close.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainView {
@@ -57,10 +79,17 @@ pub async fn chain_view<C: ChainClient>(
     chain: &C,
     netuid: Netuid,
     epoch_block: Block,
-    units_per_alpha: u64,
+    price: PoolPrice,
 ) -> Result<ChainView, EpochError> {
     let before = Block::new(epoch_block.get().saturating_sub(1));
     let params = chain.subnet_at(netuid, epoch_block).await?;
+    let units_per_alpha = match price {
+        PoolPrice::UnitsPerAlpha(units) => units,
+        PoolPrice::TaoUsdCents(cents) => {
+            let moving = chain.moving_price_at(netuid, epoch_block).await?;
+            units_per_alpha_from(moving, cents).ok_or(EpochError::Range("pool price"))?
+        }
+    };
     let graph = chain.metagraph_at(netuid, epoch_block).await?;
     let pending = chain.pending_server_emission_at(netuid, before).await?;
     Ok(ChainView {
@@ -81,6 +110,21 @@ mod tests {
         assert_eq!(pool_estimate(410 * 39, 40, 7).alpha_rao(), 410 * 40);
         assert_eq!(pool_estimate(0, 40, 7).alpha_rao(), 0);
         assert_eq!(pool_estimate(5, 1, 7).alpha_rao(), 5, "a one-block tempo collects one block");
+    }
+
+    #[test]
+    fn the_price_is_the_moving_price_times_the_tao_quote() {
+        // 0.00205 TAO per alpha at $146.88: $0.301 per alpha, 3.01e9 units.
+        let bits = (205u128 << 32) / 100_000;
+        let units = units_per_alpha_from(bits, 14_688).unwrap();
+        assert!((3_010_000_000..3_012_000_000).contains(&units), "{units}");
+        let one_usd = u128::from(sn46_types::units::Units::ONE_USD.get());
+        assert_eq!(UNITS_PER_CENT * 100, one_usd, "a cent is a hundredth of a dollar");
+        assert_eq!(units_per_alpha_from(1 << 32, 10), Some(1_000_000_000), "1 TAO at $0.10");
+        assert_eq!(units_per_alpha_from(0, 14_688), None, "no price is refused");
+        assert_eq!(units_per_alpha_from(1 << 32, 0), None);
+        assert_eq!(units_per_alpha_from(u128::MAX, 2), None, "overflow is refused");
+        assert_eq!(units_per_alpha_from(1 << 80, 100_000_000), None, "past 64 bits is refused");
     }
 }
 

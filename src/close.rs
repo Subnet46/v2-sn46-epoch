@@ -8,7 +8,7 @@ use sn46_types::units::RateCard;
 
 use crate::inputs::{Work, miner_inputs};
 use crate::store::Store;
-use crate::view::{ChainView, chain_view};
+use crate::view::{ChainView, PoolPrice, chain_view};
 use crate::{EpochError, key_of, pay_epoch_of};
 
 /// Where and how the validator pays: fixed per deployment.
@@ -18,10 +18,17 @@ pub struct EpochConfig {
     pub netuid: Netuid,
     /// The UID the burn share goes to: one the owner's coldkey holds (checked at every close).
     pub burn_uid: Uid,
-    /// Customer units one alpha is worth: the price the pool is valued at.
-    pub units_per_alpha: u64,
     /// Our validator hotkey: whose reveal decides which epoch paid a mode A row.
     pub validator: Hotkey,
+}
+
+/// Which close to gather: the claim epoch, its ledger watermark and the price of its pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Closing {
+    pub claim: EpochId,
+    /// The ledger watermark recorded for the claim epoch: its work runs up to here.
+    pub to_seq: u64,
+    pub price: PoolPrice,
 }
 
 /// The facts of one close.
@@ -69,9 +76,9 @@ pub async fn gather<C: ChainClient>(
     store: &Store,
     chain: &C,
     config: &EpochConfig,
-    claim: EpochId,
-    to_seq: u64,
+    closing: Closing,
 ) -> Result<CloseFacts, EpochError> {
+    let Closing { claim, to_seq, price } = closing;
     let key = key_of(&claim)?;
     let earlier = store.summary_before(key).await?;
     // The lower bound is where the last completed summary ended, never an orphan watermark a
@@ -94,7 +101,7 @@ pub async fn gather<C: ChainClient>(
     };
     let work = store.work(from_seq, to_seq).await?;
     let miners = miner_inputs(&work, &balances)?;
-    let view = chain_view(chain, config.netuid, claim.end(), config.units_per_alpha).await?;
+    let view = chain_view(chain, config.netuid, claim.end(), price).await?;
     let pay = pay_epoch_of(claim, view.tempo).ok_or(EpochError::Range("pay epoch"))?;
     let facts = CloseFacts {
         key,
