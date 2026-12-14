@@ -155,6 +155,26 @@ impl Earlier {
     }
 }
 
+/// Whether a stored summary has miner lines: one without settles itself, with no payout lines.
+pub fn has_lines(summary: &StoredSummary) -> Result<bool, EpochError> {
+    let parsed = EpochSummary::parse(&summary.bytes)
+        .map_err(|_| EpochError::Corrupt("a stored summary does not parse"))?;
+    Ok(!parsed.miners.is_empty())
+}
+
+/// Whether a close starts from the reference validator's checkpoint rather than from the
+/// validator's own latest summary: when there is one and it is the newer.
+pub fn starts_from_checkpoint(
+    own: Option<&StoredSummary>,
+    checkpoint: Option<&StoredSummary>,
+) -> bool {
+    match (own, checkpoint) {
+        (Some(own), Some(checkpoint)) => checkpoint.key > own.key,
+        (None, Some(_)) => true,
+        (_, None) => false,
+    }
+}
+
 /// Whether `summary` may be stored for a close that starts at `start`: it names exactly that
 /// predecessor. A source checks this before it stores, so no chain forks from a summary the
 /// ledger did not give.

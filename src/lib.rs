@@ -1,6 +1,7 @@
 //! What an epoch close reads, shared by the signer (which builds a summary from it) and the
 //! auditor (which rebuilds the summary from the same reads and checks the signer's against it).
 //!
+//! - [`boundary`]: what control's boundary job writes: an epoch's watermark and its work set.
 //! - [`source`]: the ledger as one validator sees it ([`source::EpochSource`]): where a close
 //!   starts, the work between two watermarks, the rate cards it cites, and the validator's own
 //!   summaries, verdicts, payout lines and mode A commits. [`store`] is it over Postgres, [`mem`]
@@ -16,6 +17,7 @@
 //! key, the same on every machine.
 #![forbid(unsafe_code)]
 
+pub mod boundary;
 pub mod close;
 pub mod deploy;
 pub mod feed;
@@ -51,8 +53,6 @@ pub enum EpochError {
     NotTheStart,
     #[error("a watermark out of order: epochs are recorded as they end, each once")]
     WatermarkOrder,
-    #[error("the ledger's schema does not hold {0} yet")]
-    NotInSchema(&'static str),
     #[error("deployment file: {0}")]
     Deployment(String),
 }

@@ -3751,7 +3751,7 @@ dependencies = [
 [[package]]
 name = "sn46-ledger"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-ledger.git?rev=c6dadc8c8a374900d1cd29bb163f4eb57605398f#c6dadc8c8a374900d1cd29bb163f4eb57605398f"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-ledger.git?rev=aa978b9d035841879c86d23f72dba23b0b2d04ce#aa978b9d035841879c86d23f72dba23b0b2d04ce"
 dependencies = [
  "aws-lc-rs",
  "diesel",

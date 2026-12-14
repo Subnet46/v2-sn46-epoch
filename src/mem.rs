@@ -10,7 +10,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use sn46_types::epoch::EpochSummary;
 use sn46_types::ids::{Hotkey, RateVersion};
 use sn46_types::units::RateCard;
 
@@ -20,7 +19,8 @@ use crate::inputs::Work;
 use crate::rates::{Reading, parse_rate_file};
 use crate::source::{
     CHECKPOINT_LOOKBACK, Commit, Earlier, EpochSource, PayoutLines, PayoutRow,
-    RATE_CARDS_CITED_MAX, StoredSummary, Verdict, Watermark, follows, same_payouts,
+    RATE_CARDS_CITED_MAX, StoredSummary, Verdict, Watermark, follows, has_lines, same_payouts,
+    starts_from_checkpoint,
 };
 
 #[derive(Debug, Default)]
@@ -62,6 +62,16 @@ impl MemLedger {
     /// boundary that was missed gets its watermark late, at the sequence of that later moment,
     /// but never after a later epoch got one ([`EpochError::WatermarkOrder`]).
     pub fn record_watermark(&self, key: i64) -> Result<Watermark, EpochError> {
+        self.watermark(key, true)
+    }
+
+    /// The watermark of an epoch from before work sets were recorded: no work hash is in its
+    /// summary. For a ledger seeded with the closes of that time.
+    pub fn record_legacy_watermark(&self, key: i64) -> Result<Watermark, EpochError> {
+        self.watermark(key, false)
+    }
+
+    fn watermark(&self, key: i64, work_recorded: bool) -> Result<Watermark, EpochError> {
         let mut books = self.books();
         if let Some(recorded) = books.watermarks.get(&key) {
             return Ok(*recorded);
@@ -70,7 +80,7 @@ impl MemLedger {
             return Err(EpochError::WatermarkOrder);
         }
         let to_seq = u64::try_from(books.work.len()).unwrap_or(u64::MAX);
-        let watermark = Watermark { to_seq, work_recorded: true };
+        let watermark = Watermark { to_seq, work_recorded };
         debug_assert!(books.watermarks.values().all(|earlier| earlier.to_seq <= to_seq));
         books.watermarks.insert(key, watermark);
         Ok(watermark)
@@ -103,12 +113,6 @@ impl MemLedger {
 pub struct MemSource {
     ledger: MemLedger,
     validator: Hotkey,
-}
-
-fn has_lines(summary: &StoredSummary) -> Result<bool, EpochError> {
-    let parsed = EpochSummary::parse(&summary.bytes)
-        .map_err(|_| EpochError::Corrupt("a stored summary does not parse"))?;
-    Ok(!parsed.miners.is_empty())
 }
 
 /// `whose` summaries before epoch `key`, latest first.
@@ -160,11 +164,12 @@ fn start_of(books: &Books, me: Hotkey, key: i64) -> Result<Option<Earlier>, Epoc
     }
     let own = before(books, me, key).next().cloned();
     let checkpoint = checkpoint(books, key)?.filter(|(reference, _)| *reference != me);
+    let checked = checkpoint.as_ref().map(|(_, summary)| summary);
+    let from_reference = starts_from_checkpoint(own.as_ref(), checked);
     match (own, checkpoint) {
-        (Some(own), Some((_, check))) if own.key >= check.key => earlier(books, me, own),
-        (_, Some((reference, check))) => earlier(books, reference, check),
-        (Some(own), None) => earlier(books, me, own),
-        (None, None) => Ok(None),
+        (_, Some((reference, check))) if from_reference => earlier(books, reference, check),
+        (Some(own), _) => earlier(books, me, own),
+        (None, _) => Ok(None),
     }
 }
 

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use sn46_chain::fake::{FakeChain, FakeSubnet};
 use sn46_chain::{ChainClient, Neuron, Runtime, SubnetParams};
+use sn46_epoch::boundary::record_boundary;
 use sn46_epoch::close::{CloseFacts, Closing, EpochConfig, gather};
 use sn46_epoch::feed::work_hash;
 use sn46_epoch::inputs::{Work, owed_mismatch};
@@ -63,8 +64,10 @@ pub fn posted_card(version: u32, model: Model, per_prompt: u64) -> String {
 pub struct TestDb {
     /// As the database owner: fills the ledger like routers do.
     pub ledger: sn46_ledger::Ledger,
+    /// As control's ledger endpoint: the role `sn46_feed`.
     pub store: Store,
     pub url: String,
+    feed_url: String,
     admin: String,
     name: String,
     /// The router sequence of the next settlement.
@@ -89,8 +92,11 @@ impl TestDb {
         let url = format!("{base}/{name}");
         sn46_ledger::db::migrate(&url).await.unwrap();
         let ledger = sn46_ledger::Ledger::connect(&url, 8).unwrap();
-        let store = Store::connect(&url, 4).unwrap();
-        let db = Self { ledger, store, url, admin, name, next_seq: AtomicU64::new(1) };
+        // Everything the epoch crate does, it does with the endpoint's grants and no others.
+        let feed_url = format!("{url}?options=-c%20role%3Dsn46_feed");
+        let store = Store::connect(&feed_url, 4).unwrap();
+        let next_seq = AtomicU64::new(1);
+        let db = Self { ledger, store, url, feed_url, admin, name, next_seq };
         db.sql("INSERT INTO ledger.customers VALUES (1, 1, 'prepaid', 0)").await.unwrap();
         db.sql("INSERT INTO ledger.wallets (customer, pot, cash) VALUES (1, 1, 100000000000)")
             .await
@@ -101,6 +107,11 @@ impl TestDb {
     pub async fn sql(&self, statement: &str) -> Result<usize, diesel::result::Error> {
         let mut conn = AsyncPgConnection::establish(&self.url).await.unwrap();
         diesel::sql_query(statement).execute(&mut conn).await
+    }
+
+    /// A connection as control's boundary job holds one: the role `sn46_feed`.
+    pub async fn feed(&self) -> AsyncPgConnection {
+        AsyncPgConnection::establish(&self.feed_url).await.unwrap()
     }
 
     pub async fn finish(self) {
@@ -121,14 +132,13 @@ pub trait Ledger {
     async fn settle(&self, work: &[Settled]);
     /// Records the watermark of epoch `key` at the journal's end, as the boundary job does.
     async fn record_watermark(&self, key: i64) -> Result<Watermark, EpochError>;
+    /// Records a watermark as the signer of before did: at the journal's end, with no work set.
+    async fn record_legacy_watermark(&self, key: i64) -> Result<Watermark, EpochError>;
     /// Loads a rate file as control does: its bytes, under its version.
     async fn load_card(&self, version: u32, body: &str);
+    /// Names the reference validator.
+    async fn set_reference(&self, validator: Hotkey);
     fn source(&self, validator: Hotkey) -> Self::Source;
-}
-
-/// A ledger with the per-validator rules of ADR 0026: several chains and a reference validator.
-pub trait PerValidator: Ledger {
-    fn set_reference(&self, validator: Hotkey);
 }
 
 impl Ledger for MemLedger {
@@ -144,14 +154,14 @@ impl Ledger for MemLedger {
     async fn load_card(&self, version: u32, body: &str) {
         assert!(MemLedger::load_card(self, version, body.as_bytes()), "version {version} twice");
     }
+    async fn record_legacy_watermark(&self, key: i64) -> Result<Watermark, EpochError> {
+        MemLedger::record_legacy_watermark(self, key)
+    }
+    async fn set_reference(&self, validator: Hotkey) {
+        MemLedger::set_reference(self, validator);
+    }
     fn source(&self, validator: Hotkey) -> MemSource {
         MemLedger::source(self, validator)
-    }
-}
-
-impl PerValidator for MemLedger {
-    fn set_reference(&self, validator: Hotkey) {
-        MemLedger::set_reference(self, validator);
     }
 }
 
@@ -167,8 +177,25 @@ impl Ledger for TestDb {
         self.ledger.settle_batch(&batch, UnixMillis::new(NOW)).await.unwrap();
     }
     async fn record_watermark(&self, key: i64) -> Result<Watermark, EpochError> {
+        record_boundary(&mut self.feed().await, key, NOW).await
+    }
+    async fn record_legacy_watermark(&self, key: i64) -> Result<Watermark, EpochError> {
         let to_seq = self.ledger.epoch_watermark().await.unwrap();
-        self.store.record_watermark(key, to_seq, NOW).await
+        self.sql(&format!("INSERT INTO validator.epoch_watermarks VALUES ({key}, {to_seq}, 0)"))
+            .await
+            .unwrap();
+        Ok(Watermark { to_seq, work_recorded: false })
+    }
+    async fn set_reference(&self, validator: Hotkey) {
+        let hex: String = validator.public_key().iter().map(|b| format!("{b:02x}")).collect();
+        let mut feed = self.feed().await;
+        diesel::sql_query(format!(
+            "INSERT INTO validator.reference (hotkey) VALUES ('\\x{hex}') \
+             ON CONFLICT (one) DO UPDATE SET hotkey = EXCLUDED.hotkey"
+        ))
+        .execute(&mut feed)
+        .await
+        .unwrap();
     }
     async fn load_card(&self, version: u32, body: &str) {
         let body = body.replace('\'', "''");

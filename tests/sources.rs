@@ -1,19 +1,14 @@
 //! The contract of [`EpochSource`], written once and run against every implementation: the memory
-//! ledger and Postgres. A case is a function over [`common::Ledger`]; `contract!` makes one test
-//! of it per implementation.
-//!
-//! The cases under `per_validator!` need what only the per-validator ledger of ADR 0026 holds
-//! (several chains, a reference validator, idle counts, the commit journal, late watermarks).
-//! They run against the memory ledger now; the Postgres source joins them when it is on the
-//! per-validator schema, by adding it to that macro.
+//! ledger and Postgres (as the role `sn46_feed`). A case is a function over [`common::Ledger`];
+//! `contract!` makes one test of it per implementation.
 #![allow(clippy::unwrap_used, clippy::disallowed_macros, clippy::arithmetic_side_effects)]
 #![allow(clippy::indexing_slicing, clippy::cast_possible_truncation, clippy::panic)]
 
 mod common;
 
 use common::{
-    Ledger, MINER, PRICE, PerValidator, Settled, TestDb, VALIDATOR, audit_like_the_auditor,
-    boundary, chain, close, facts_of, next_epoch, payouts_of, posted_card, summary_of,
+    Ledger, MINER, PRICE, Settled, TestDb, VALIDATOR, audit_like_the_auditor, boundary, chain,
+    close, facts_of, next_epoch, payouts_of, posted_card, summary_of,
 };
 use sn46_epoch::close::stored_price;
 use sn46_epoch::mem::MemLedger;
@@ -49,17 +44,6 @@ macro_rules! contract {
     };
 }
 
-macro_rules! per_validator {
-    ($($case:ident),* $(,)?) => {
-        mod mem_per_validator {
-            $(#[tokio::test]
-            async fn $case() {
-                super::$case(&sn46_epoch::mem::MemLedger::default()).await;
-            })*
-        }
-    };
-}
-
 contract!(
     a_watermark_is_recorded_once_and_is_the_same_for_every_validator,
     work_is_read_between_watermarks_in_journal_order_with_what_owes_nothing,
@@ -72,14 +56,13 @@ contract!(
     a_payable_record_that_says_zero_fails_the_audit_and_a_miner_cut_passes,
     a_reference_card_is_audited_on_the_expected_cache,
     four_models_close_and_audit_each_on_its_own_card,
-);
-
-per_validator!(
+    a_close_waits_while_its_watermark_is_missing,
     two_validators_with_equal_summary_hashes_keep_their_own_chains,
     a_lagging_validator_starts_from_the_reference_checkpoint,
     a_missed_boundary_gets_a_late_watermark_and_no_work_is_claimed_twice,
     idle_counts_ride_with_the_payout_lines,
     a_mode_a_commit_is_journalled_once_per_validator,
+    a_legacy_chain_is_followed_by_a_first_summary_with_a_work_hash,
 );
 
 async fn a_watermark_is_recorded_once_and_is_the_same_for_every_validator<L: Ledger>(ledger: &L) {
@@ -336,9 +319,7 @@ async fn four_models_close_and_audit_each_on_its_own_card<L: Ledger>(ledger: &L)
     assert_eq!(audit_like_the_auditor(&source, &fake, &stored.bytes).await, Ok(()));
 }
 
-async fn two_validators_with_equal_summary_hashes_keep_their_own_chains<L: PerValidator>(
-    ledger: &L,
-) {
+async fn two_validators_with_equal_summary_hashes_keep_their_own_chains<L: Ledger>(ledger: &L) {
     ledger.load_card(1, &posted_card(1, DEEPSEEK, 1)).await;
     let (fake, ours, theirs) = (chain(), ledger.source(VALIDATOR), ledger.source(OTHER));
     ledger.settle(&[Settled::new(DEEPSEEK, 1, 100, 100)]).await;
@@ -384,9 +365,9 @@ async fn two_validators_with_equal_summary_hashes_keep_their_own_chains<L: PerVa
     assert_eq!(ledger.source(NEW).payout_rows(one.key).await, Ok(Vec::new()));
 }
 
-async fn a_lagging_validator_starts_from_the_reference_checkpoint<L: PerValidator>(ledger: &L) {
+async fn a_lagging_validator_starts_from_the_reference_checkpoint<L: Ledger>(ledger: &L) {
     ledger.load_card(1, &posted_card(1, DEEPSEEK, 1)).await;
-    ledger.set_reference(VALIDATOR);
+    ledger.set_reference(VALIDATOR).await;
     let (fake, ours, lagging) = (chain(), ledger.source(VALIDATOR), ledger.source(OTHER));
     ledger.settle(&[Settled::new(DEEPSEEK, 1, 100, 100)]).await;
     let first = boundary(ledger, &fake).await;
@@ -436,7 +417,7 @@ async fn a_lagging_validator_starts_from_the_reference_checkpoint<L: PerValidato
     assert_eq!((next.validator, next.summary), (OTHER, their_three));
 }
 
-async fn a_missed_boundary_gets_a_late_watermark_and_no_work_is_claimed_twice<L: PerValidator>(
+async fn a_missed_boundary_gets_a_late_watermark_and_no_work_is_claimed_twice<L: Ledger>(
     ledger: &L,
 ) {
     ledger.load_card(1, &posted_card(1, DEEPSEEK, 1)).await;
@@ -454,7 +435,7 @@ async fn a_missed_boundary_gets_a_late_watermark_and_no_work_is_claimed_twice<L:
     assert_eq!(ledger.record_watermark(key_two).await.unwrap().to_seq, 3);
     assert_eq!(ledger.record_watermark(key_one).await, Ok(late));
     let between = ledger.record_watermark(key_one + 1).await;
-    assert_eq!(between, Err(EpochError::WatermarkOrder), "never behind a recorded epoch");
+    assert_eq!(between, Err(EpochError::WatermarkOrder), "never below a recorded epoch");
     // The backlog is covered once: the first close takes all three, the second none.
     let (summary, one) = close(&source, &fake, first).await;
     assert_eq!(summary.miners[0].models[0].requests, 3);
@@ -470,7 +451,7 @@ async fn a_missed_boundary_gets_a_late_watermark_and_no_work_is_claimed_twice<L:
     assert_eq!((summary.watermarks.from_seq(), summary.watermarks.to_seq()), (3, 4));
 }
 
-async fn idle_counts_ride_with_the_payout_lines<L: PerValidator>(ledger: &L) {
+async fn idle_counts_ride_with_the_payout_lines<L: Ledger>(ledger: &L) {
     ledger.load_card(1, &posted_card(1, DEEPSEEK, 1)).await;
     let (fake, source) = (chain(), ledger.source(VALIDATOR));
     ledger.settle(&[Settled::new(DEEPSEEK, 1, 100, 100)]).await;
@@ -495,7 +476,7 @@ async fn idle_counts_ride_with_the_payout_lines<L: PerValidator>(ledger: &L) {
     assert!(start.idle_before().unwrap().counts().is_empty());
 }
 
-async fn a_mode_a_commit_is_journalled_once_per_validator<L: PerValidator>(ledger: &L) {
+async fn a_mode_a_commit_is_journalled_once_per_validator<L: Ledger>(ledger: &L) {
     let (ours, theirs) = (ledger.source(VALIDATOR), ledger.source(OTHER));
     let commit = Commit { key: 40, row_hash: [3; 32], reveal_round: 77, commit_block: None };
     assert_eq!(ours.commit_at(40).await, Ok(None));
@@ -513,26 +494,104 @@ async fn a_mode_a_commit_is_journalled_once_per_validator<L: PerValidator>(ledge
     assert_eq!(theirs.record_commit(&other).await, Ok(other));
 }
 
-/// What today's `validator` schema does not hold yet, said by the Postgres source rather than
-/// silently dropped (`store.rs`, module doc).
+async fn a_close_waits_while_its_watermark_is_missing<L: Ledger>(ledger: &L) {
+    ledger.load_card(1, &posted_card(1, DEEPSEEK, 1)).await;
+    let (fake, source) = (chain(), ledger.source(VALIDATOR));
+    ledger.settle(&[Settled::new(DEEPSEEK, 1, 100, 100)]).await;
+    // The epoch ended on the chain, and the boundary job has not recorded it: nothing to close
+    // over. A source has no way to record one itself; the close asks again.
+    let claim = next_epoch(&fake).await;
+    let key = key_of(&claim).unwrap();
+    assert_eq!(source.watermark_at(key).await, Ok(None));
+    assert_eq!(source.watermark_at(key).await, Ok(None), "asking records nothing");
+    assert_eq!(source.summary_at(key).await, Ok(None));
+    ledger.settle(&[Settled::new(DEEPSEEK, 1, 100, 100)]).await;
+    // Recorded late, it covers what was settled meanwhile; then the close goes through.
+    let recorded = ledger.record_watermark(key).await.unwrap();
+    assert_eq!((recorded.to_seq, recorded.work_recorded), (2, true));
+    assert_eq!(source.watermark_at(key).await, Ok(Some(recorded)));
+    let (summary, _) = close(&source, &fake, claim).await;
+    assert_eq!(summary.miners[0].models[0].requests, 2);
+}
+
+async fn a_legacy_chain_is_followed_by_a_first_summary_with_a_work_hash<L: Ledger>(ledger: &L) {
+    ledger.load_card(1, &posted_card(1, DEEPSEEK, 1)).await;
+    ledger.set_reference(VALIDATOR).await;
+    let (fake, ours, new) = (chain(), ledger.source(VALIDATOR), ledger.source(NEW));
+    // Two closes from before work sets were recorded, as the seeded ledger holds them: a
+    // watermark with no work set, a summary with no work hash, payout lines with no idle count.
+    let mut legacy = Vec::new();
+    for owed in [100, 60] {
+        ledger.settle(&[Settled::new(DEEPSEEK, 1, owed, owed)]).await;
+        let claim = next_epoch(&fake).await;
+        let recorded = ledger.record_legacy_watermark(key_of(&claim).unwrap()).await.unwrap();
+        assert!(!recorded.work_recorded);
+        let (summary, stored) = close(&ours, &fake, claim).await;
+        assert_eq!(summary.work, None);
+        let rows = payouts_of(&summary, 30, None);
+        ours.store_payouts(stored.key, &stored.hash, &rows).await.unwrap();
+        legacy.push(stored);
+    }
+    assert_eq!(
+        legacy[1].previous.map(|p| (p.validator, p.hash)),
+        Some((VALIDATOR, legacy[0].hash))
+    );
+    // The first close with a work set continues the last legacy summary, for the reference
+    // validator and for one that starts now alike.
+    ledger.settle(&[Settled::new(DEEPSEEK, 1, 50, 50)]).await;
+    let claim = boundary(ledger, &fake).await;
+    let last = Predecessor { validator: VALIDATOR, key: legacy[1].key, hash: legacy[1].hash };
+    let (summary, first) = close(&ours, &fake, claim).await;
+    assert!(summary.work.is_some());
+    assert_eq!(first.previous, Some(last));
+    assert_eq!((summary.watermarks.from_seq(), summary.watermarks.to_seq()), (2, 3));
+    assert_eq!(summary.miners[0].claim, Owed::new(Units::new(80)), "50 and the 30 carried");
+    let start = new.start(first.key).await.unwrap().unwrap();
+    assert!(start.idle_before().unwrap().counts().is_empty(), "legacy lines count from zero");
+    assert_eq!(close(&new, &fake, claim).await.1, first);
+    // The legacy closes still rebuild and audit, from the journal, after work sets began.
+    for stored in legacy.iter().chain([&first]) {
+        audit_like_the_auditor(&ours, &fake, &stored.bytes).await.unwrap();
+    }
+}
+
+/// The work sets are the endpoint's to serve and nobody's to change: the endpoint's own role
+/// cannot, and a close refuses one that was changed anyway.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_postgres_source_says_what_its_schema_does_not_hold() {
-    let Some(db) = TestDb::new("the_postgres_source_says").await else { return };
+async fn a_tampered_work_set_is_refused() {
+    use diesel_async::RunQueryDsl;
+    let Some(db) = TestDb::new("a_tampered_work_set_is_refused").await else { return };
     db.load_card(1, &posted_card(1, DEEPSEEK, 1)).await;
     let (fake, source) = (chain(), db.source(VALIDATOR));
-    db.settle(&[Settled::new(DEEPSEEK, 1, 100, 100)]).await;
-    let claim = boundary(&db, &fake).await;
-    let watermark = source.watermark_at(key_of(&claim).unwrap()).await.unwrap().unwrap();
-    assert!(!watermark.work_recorded, "no work sets: a summary carries no work hash");
-    let (summary, stored) = close(&source, &fake, claim).await;
-    assert_eq!(summary.work, None);
-    let rows = payouts_of(&summary, 30, Some(7));
-    let lines = source.store_payouts(stored.key, &stored.hash, &rows).await.unwrap();
-    assert_eq!(lines[0].1.idle_epochs, None, "no idle counts: they read back as none");
-    let commit = Commit { key: stored.key, row_hash: [3; 32], reveal_round: 7, commit_block: None };
-    let refused = Err(EpochError::NotInSchema("the mode A commit journal"));
-    assert_eq!(source.record_commit(&commit).await, refused);
-    assert_eq!(source.commit_at(stored.key).await, Ok(None));
+    let mut claims = Vec::new();
+    for _ in 0..3 {
+        db.settle(&[Settled::new(DEEPSEEK, 1, 100, 100)]).await;
+        claims.push(boundary(&db, &fake).await);
+    }
+    // One close over three epochs' work sets, which tile its range.
+    let facts = facts_of(&source, &fake, claims[2], PRICE).await.unwrap();
+    assert_eq!((facts.work.len(), facts.watermarks.to_seq()), (3, 3));
+    let change = "UPDATE validator.epoch_work SET blob = set_byte(blob, 90, 1)";
+    let denied = diesel::sql_query(change).execute(&mut db.feed().await).await;
+    assert!(denied.unwrap_err().to_string().contains("permission denied"));
+    let first = format!("{change} WHERE epoch = {}", key_of(&claims[0]).unwrap());
+    // Changed bytes under the stored hash.
+    assert_eq!(db.sql(&first).await, Ok(1));
+    let refused = facts_of(&source, &fake, claims[2], PRICE).await;
+    assert_eq!(refused, Err(EpochError::Corrupt("a work set does not match its hash")));
+    // Changed bytes and their hash with them: the close reads it, and its summary would not
+    // carry the hash the honest ones do.
+    db.sql("UPDATE validator.epoch_work SET sha256 = sha256(blob)").await.unwrap();
+    let forged = facts_of(&source, &fake, claims[2], PRICE).await.unwrap();
+    assert_ne!(forged.work_hash, facts.work_hash);
+    assert!(audit_like_the_auditor(&source, &fake, &summary_of(&facts).1.bytes).await.is_err());
+    // A work set gone from the middle of the range.
+    let gone =
+        format!("DELETE FROM validator.epoch_work WHERE epoch = {}", key_of(&claims[1]).unwrap());
+    assert_eq!(db.sql(&gone).await, Ok(1));
+    let refused = facts_of(&source, &fake, claims[2], PRICE).await;
+    let untiled = EpochError::Corrupt("the work sets do not tile the range of the close");
+    assert_eq!(refused, Err(untiled));
     db.finish().await;
 }
 
