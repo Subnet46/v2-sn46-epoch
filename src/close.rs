@@ -59,6 +59,8 @@ impl CloseFacts {
             pay_epoch: self.pay,
             mode: self.view.mode,
             watermarks: self.watermarks,
+            // No work set is recorded for an epoch yet (ADR 0026): no work hash.
+            work: None,
             top_ups: &[],
             previous: self.previous,
             pool: self.view.pool,
