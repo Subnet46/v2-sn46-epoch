@@ -1,0 +1,19 @@
+# Qwen3.8-27B, rate card version 6 (units per token, 10,000 = $1/M): first reference card,
+# priced at the market (ADR 0028, plan decision 8). Cheaper Inference charges cache writes
+# (Codex plan finding 10).
+version = 6
+model = "Qwen/Qwen3.8-27B"
+price = { prompt = 2500, cached = 600, completion = 25000 }
+bonus_min = 10
+bonus_max = 20
+reference = { prompt = 2083, cached = 500, completion = 20833 }
+
+[provider_costs]
+deepinfra = { prompt = 2000, cached = 500, completion = 25000 }
+cheaperinference = { prompt = 3250, cached = 325, completion = 19500 }
+openscale = { prompt = 400, cached = 100, completion = 12500 }
+engy = { prompt = 450, cached = 150, completion = 3200 }
+redpill = { prompt = 2000, cached = 500, completion = 25000 }
+
+[cache_write]
+cheaperinference = 4060

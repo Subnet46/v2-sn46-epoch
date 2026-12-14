@@ -1,0 +1,16 @@
+# Kimi K3.1 Pro, rate card version 4 (production) (units per token, 10,000 = $1/M): first reference card,
+# priced at the market (ADR 0028, plan decision 8). R = Cheaper Inference's cost.
+version = 4
+model = "moonshotai/Kimi-K3.1-Pro"
+price = { prompt = 20400, cached = 2400, completion = 102000 }
+bonus_min = 10
+bonus_max = 20
+reference = { prompt = 17000, cached = 1700, completion = 85000 }
+
+[provider_costs]
+deepinfra = { prompt = 20000, cached = 2000, completion = 100000 }
+cheaperinference = { prompt = 17000, cached = 1700, completion = 85000 }
+surplus = { prompt = 20000, cached = 2000, completion = 100000 }
+openscale = { prompt = 3000, cached = 2000, completion = 90000 }
+engy = { prompt = 2400, cached = 1200, completion = 60000 }
+redpill = { prompt = 20000, cached = 2000, completion = 100000 }

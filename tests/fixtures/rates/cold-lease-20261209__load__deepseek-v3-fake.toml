@@ -1,0 +1,16 @@
+# Rate card version 3 (units per token): the first reference card (ADR 0027).
+version = 3
+model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+price = { prompt = 3000, cached = 54, completion = 12000 }
+bonus_min = 10
+bonus_max = 20
+reference = { prompt = 1500, cached = 45, completion = 7100 }
+
+[provider_costs]
+fake = { prompt = 100, cached = 10, completion = 400 }
+deepinfra = { prompt = 1400, cached = 40, completion = 4200 }
+cheaperinference = { prompt = 660, cached = 14, completion = 2640 }
+surplus = { prompt = 1500, cached = 51, completion = 7000 }
+openscale = { prompt = 600, cached = 30, completion = 2400 }
+engy = { prompt = 600, cached = 60, completion = 2400 }
+redpill = { prompt = 3000, cached = 60, completion = 12000 }

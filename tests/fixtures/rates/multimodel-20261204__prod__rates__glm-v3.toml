@@ -1,0 +1,16 @@
+# GLM-5.3-Flash, rate card version 3 (production) (units per token, 10,000 = $1/M): first reference card,
+# priced at the market (ADR 0028, plan decision 8). Costs: providers' /models of 4 Dec (prices.md).
+version = 3
+model = "zai-org/GLM-5.3-Flash"
+price = { prompt = 1800, cached = 360, completion = 6000 }
+bonus_min = 10
+bonus_max = 20
+reference = { prompt = 1500, cached = 300, completion = 5000 }
+
+[provider_costs]
+deepinfra = { prompt = 1500, cached = 300, completion = 5000 }
+cheaperinference = { prompt = 1275, cached = 255, completion = 4250 }
+surplus = { prompt = 1400, cached = 300, completion = 5000 }
+openscale = { prompt = 1200, cached = 240, completion = 4000 }
+engy = { prompt = 1350, cached = 270, completion = 4500 }
+redpill = { prompt = 1500, cached = 300, completion = 5000 }

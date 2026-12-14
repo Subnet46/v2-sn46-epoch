@@ -6,7 +6,8 @@
 //!   payouts).
 //! - [`inputs`]: settled work folded into the payout core's `MinerInput`s, pure.
 //! - [`view`]: the chain at the close block as the payout core needs it: metagraph, pool, mode.
-//! - [`rates`]: rate files (the TOML control loads) read back into `RateCard`s.
+//! - [`rates`]: the one parser of rate files (the TOML control loads and the ledger keeps): the
+//!   card, and control's cost figures beside it.
 //! - [`close`]: all of the above for one close, gathered the same way by signer and auditor.
 //!
 //! The epoch key of the validator tables is the claim epoch's last block: one chain epoch, one
@@ -34,7 +35,7 @@ pub enum EpochError {
     #[error("a stored record does not parse: {0}")]
     Corrupt(&'static str),
     #[error("rate file: {0}")]
-    Rate(String),
+    Rate(#[from] rates::RateFileError),
     #[error("the metagraph is not a snapshot of a chain: {0}")]
     Metagraph(#[from] sn46_payout::summary::MetagraphError),
     #[error("the previous epoch is not settled yet")]

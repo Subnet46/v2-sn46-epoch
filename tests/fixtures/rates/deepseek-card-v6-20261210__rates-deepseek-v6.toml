@@ -1,0 +1,19 @@
+# DeepSeek, rate card version 6 (production): the cost-plus card of 2 Dec (version 2) with the cost rows
+# of Surplus and Cheaper Inference at their prices of 10 Dec 2026 (each provider's GET /models,
+# campaigns/uid99-emission-20261210/models). Other rows, the price and the bonus band are unchanged.
+# Units per token; 1 unit = $1e-10/token, so 10000 units = $1/M tokens.
+version = 6
+model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+price = { prompt = 3000, cached = 54, completion = 12000 }   # $0.30 / $0.0054 / $1.20 per M
+bonus_min = 10
+bonus_max = 20
+
+[provider_costs]
+deepinfra = { prompt = 1400, cached = 40, completion = 4200 }
+# $0.072 / $0.00144 (rounded up) / $0.288 per M; was 660 / 14 / 2640.
+cheaperinference = { prompt = 720, cached = 15, completion = 2880 }
+# $0.1749 / $0.0051 / $0.735 per M; was 1500 / 51 / 7000.
+surplus = { prompt = 1749, cached = 51, completion = 7350 }
+openscale = { prompt = 600, cached = 30, completion = 2400 }
+engy = { prompt = 600, cached = 60, completion = 2400 }
+redpill = { prompt = 3000, cached = 60, completion = 12000 }

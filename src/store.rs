@@ -14,7 +14,7 @@ use sn46_types::units::{Owed, RateCard, Units};
 
 use crate::EpochError;
 use crate::inputs::{Balance, Work};
-use crate::rates::parse_rate_file;
+use crate::rates::{Reading, parse_rate_file};
 
 /// The most settlements one close reads: far above an epoch's work at RouterPlus scale (about
 /// 2,000 requests a minute for six hours is 720,000).
@@ -165,7 +165,7 @@ impl Store {
             .limit(RATE_CARDS_MAX)
             .load(&mut c)
             .await?;
-        bodies.iter().map(|b| parse_rate_file(b)).collect()
+        bodies.iter().map(|b| Ok(*parse_rate_file(b, Reading::Stored)?.card())).collect()
     }
 
     /// The balances the settlement of epoch `key` carried forward (its payout lines).
