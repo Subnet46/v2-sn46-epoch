@@ -12,7 +12,8 @@ it) and its auditor (which rebuilds the summary from the same reads and checks t
   Postgres on the per-validator schema, with the role of control's ledger endpoint (`sn46_feed`,
   ADR 0026); `mem::MemLedger` in memory for tests; `tests/sources.rs` holds both to one contract.
 - `boundary`: what control's boundary job writes: an epoch's watermark and its work set, under
-  the ledger's epoch lock.
+  the ledger's epoch lock; every missed boundary, oldest first, on a return after an outage; a
+  work set for a watermark recorded before work sets were.
 - `inputs`: settled work folded into the payout core's `MinerInput`s (pure).
 - `view`: the chain at the close block as the payout core needs it: metagraph, pool, consensus mode.
 - `rates`: the one parser of rate files (the TOML control loads and the ledger keeps):

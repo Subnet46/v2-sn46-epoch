@@ -53,6 +53,8 @@ pub enum EpochError {
     NotTheStart,
     #[error("a watermark out of order: epochs are recorded as they end, each once")]
     WatermarkOrder,
+    #[error("{missed} boundaries to record at once, more than a return after an outage may")]
+    Backlog { missed: usize },
     #[error("deployment file: {0}")]
     Deployment(String),
 }
