@@ -1,6 +1,7 @@
 //! The ledger as one validator sees it, as one trait (ADR 0026): what the signer, the auditor and
-//! a close read, and what they write. Two implementations: [`crate::store::PgSource`] over
-//! Postgres and [`crate::mem::MemLedger`] in memory, held to one contract by `tests/sources.rs`.
+//! a close read, and what they write. Two implementations: `store::PgSource` over Postgres
+//! (feature `postgres`) and [`crate::mem::MemLedger`] in memory, held to one contract by
+//! `tests/sources.rs`.
 //!
 //! Watermarks, work and rate cards are the same for every validator. Summaries, verdicts, payout
 //! lines and the mode A commit journal are each validator's own: every validator keeps its own

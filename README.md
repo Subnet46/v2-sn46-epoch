@@ -36,12 +36,17 @@ it) and its auditor (which rebuilds the summary from the same reads and checks t
 ## Build and test
 
 ```sh
-SN46_LEDGER_TEST_URL=$(../sn46-router/scripts/test-pg.sh start) cargo test
+cargo test                                                                   # no database
+SN46_LEDGER_TEST_URL=$(../sn46-router/scripts/test-pg.sh start) cargo test --features postgres
 ```
 
-The database tests (`tests/`) each make and drop their own database on that throwaway local
-Postgres; without the variable they print SKIPPED and pass. Full house
-checks: `scripts/check-rust-quality.py --root <this clone>` from the v2 workspace.
+The Postgres side (`store`, `boundary`, and with them diesel and `sn46-ledger`) is the cargo
+feature `postgres`, off by default: control enables it; a validator reaches the ledger through
+control's endpoint and links no database client. The default `cargo test` runs everything else,
+the source contract against the memory ledger included. With the feature, the database tests
+(`tests/`) each make and drop their own database on that throwaway local Postgres; without the
+variable they print SKIPPED and pass. Full house checks: `scripts/check-rust-quality.py --root
+<this clone>` from the v2 workspace (it builds the default features only).
 
 Used by `sn46-validator` (signer and auditor); builds on `v2-sn46-payout`, `v2-sn46-chain` and
 `v2-sn46-ledger`. Decisions: ADR 0009 (payout schedule), 0018 (canonical summary and separate

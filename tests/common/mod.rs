@@ -2,7 +2,8 @@
 //! migrated database per test on the throwaway Postgres of the router repo's
 //! `scripts/test-pg.sh`. With them a fake chain with a burn UID, our validator and one miner, a
 //! close made the way the signer makes one and an audit made the way the auditor makes one.
-//! Without `SN46_LEDGER_TEST_URL` (an admin URL) every database test prints SKIPPED and passes.
+//! The database half (`pg.rs`) is built with the crate's `postgres` feature; with it and without
+//! `SN46_LEDGER_TEST_URL` (an admin URL) every database test prints SKIPPED and passes.
 #![allow(
     dead_code,
     clippy::unwrap_used,
@@ -11,18 +12,19 @@
     clippy::indexing_slicing
 )]
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(feature = "postgres")]
+mod pg;
 
-use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+#[cfg(feature = "postgres")]
+pub use pg::TestDb;
+
 use sn46_chain::fake::{FakeChain, FakeSubnet};
 use sn46_chain::{ChainClient, Neuron, Runtime, SubnetParams};
-use sn46_epoch::boundary::record_boundary;
 use sn46_epoch::close::{CloseFacts, Closing, EpochConfig, gather};
 use sn46_epoch::feed::work_hash;
 use sn46_epoch::inputs::{Work, owed_mismatch};
 use sn46_epoch::mem::{MemLedger, MemSource};
 use sn46_epoch::source::{EpochSource, PayoutRow, StoredSummary, Watermark};
-use sn46_epoch::store::{PgSource, Store};
 use sn46_epoch::view::PoolPrice;
 use sn46_epoch::{EpochError, epoch_between, key_of};
 use sn46_hop::signed::summary_hash;
@@ -34,12 +36,11 @@ use sn46_types::ids::{
 };
 use sn46_types::money::Funding;
 use sn46_types::outcome::{FaultSide, Served};
-use sn46_types::record::{HedgeRole, LeasePart, Seq, SettlementFields, SettlementRecord};
+use sn46_types::record::{HedgeRole, LeasePart, SettlementFields, SettlementRecord};
 use sn46_types::request::Caller;
 use sn46_types::routing::SpeedStep;
 use sn46_types::units::{Amount, Owed, TokenCounts, Tokens, Units};
 
-static NEXT: AtomicU32 = AtomicU32::new(0);
 pub const NETUID: Netuid = Netuid::new(9);
 pub const NOW: u64 = 1_800_000_000_000;
 pub const VALIDATOR: Hotkey = Hotkey::from_public_key([2; 32]);
@@ -59,69 +60,6 @@ pub fn posted_card(version: u32, model: Model, per_prompt: u64) -> String {
          price = {{ prompt = 3300, cached = 66, completion = 13200 }}\n\
          payout = {{ prompt = {per_prompt}, cached = 0, completion = 0 }}\n"
     )
-}
-
-pub struct TestDb {
-    /// As the database owner: fills the ledger like routers do.
-    pub ledger: sn46_ledger::Ledger,
-    /// As control's ledger endpoint: the role `sn46_feed`.
-    pub store: Store,
-    pub url: String,
-    feed_url: String,
-    admin: String,
-    name: String,
-    /// The router sequence of the next settlement.
-    next_seq: AtomicU64,
-}
-
-impl TestDb {
-    pub async fn new(test: &str) -> Option<Self> {
-        let Ok(admin) = std::env::var("SN46_LEDGER_TEST_URL") else {
-            eprintln!("SKIPPED {test}: SN46_LEDGER_TEST_URL is not set");
-            return None;
-        };
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-        let name =
-            format!("e_{}_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed), nanos);
-        let mut conn = AsyncPgConnection::establish(&admin).await.unwrap();
-        diesel::sql_query(format!("CREATE DATABASE {name}")).execute(&mut conn).await.unwrap();
-        let (base, _) = admin.rsplit_once('/').unwrap();
-        let url = format!("{base}/{name}");
-        sn46_ledger::db::migrate(&url).await.unwrap();
-        let ledger = sn46_ledger::Ledger::connect(&url, 8).unwrap();
-        // Everything the epoch crate does, it does with the endpoint's grants and no others.
-        let feed_url = format!("{url}?options=-c%20role%3Dsn46_feed");
-        let store = Store::connect(&feed_url, 4).unwrap();
-        let next_seq = AtomicU64::new(1);
-        let db = Self { ledger, store, url, feed_url, admin, name, next_seq };
-        db.sql("INSERT INTO ledger.customers VALUES (1, 1, 'prepaid', 0)").await.unwrap();
-        db.sql("INSERT INTO ledger.wallets (customer, pot, cash) VALUES (1, 1, 100000000000)")
-            .await
-            .unwrap();
-        Some(db)
-    }
-
-    pub async fn sql(&self, statement: &str) -> Result<usize, diesel::result::Error> {
-        let mut conn = AsyncPgConnection::establish(&self.url).await.unwrap();
-        diesel::sql_query(statement).execute(&mut conn).await
-    }
-
-    /// A connection as control's boundary job holds one: the role `sn46_feed`.
-    pub async fn feed(&self) -> AsyncPgConnection {
-        AsyncPgConnection::establish(&self.feed_url).await.unwrap()
-    }
-
-    pub async fn finish(self) {
-        drop(self.store);
-        drop(self.ledger);
-        let mut conn = AsyncPgConnection::establish(&self.admin).await.unwrap();
-        let _ = diesel::sql_query(format!("DROP DATABASE {} WITH (FORCE)", self.name))
-            .execute(&mut conn)
-            .await;
-    }
 }
 
 /// What both ledgers offer a test: what routers and control write, and a validator's view.
@@ -170,72 +108,6 @@ impl Ledger for MemLedger {
     }
     fn source(&self, validator: Hotkey) -> MemSource {
         MemLedger::source(self, validator)
-    }
-}
-
-impl Ledger for TestDb {
-    type Source = PgSource;
-    async fn settle(&self, work: &[Settled]) {
-        let first = self.next_seq.fetch_add(work.len() as u64, Ordering::Relaxed);
-        let batch: Vec<(Seq, SettlementRecord)> = work
-            .iter()
-            .zip(first..)
-            .map(|(settled, seq)| (Seq::new(seq), settled.record(u128::from(seq))))
-            .collect();
-        self.ledger.settle_batch(&batch, UnixMillis::new(NOW)).await.unwrap();
-    }
-    async fn record_watermark(&self, key: i64) -> Result<Watermark, EpochError> {
-        record_boundary(&mut self.feed().await, key, NOW).await
-    }
-    async fn record_legacy_watermark(&self, key: i64) -> Result<Watermark, EpochError> {
-        let to_seq = self.ledger.epoch_watermark().await.unwrap();
-        self.sql(&format!("INSERT INTO validator.epoch_watermarks VALUES ({key}, {to_seq}, 0)"))
-            .await
-            .unwrap();
-        Ok(Watermark { to_seq, work_recorded: false })
-    }
-    async fn seed_summary(&self, validator: Hotkey, stored: &StoredSummary) {
-        let hex = |bytes: &[u8]| -> String {
-            let digits: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            format!("'\\x{digits}'")
-        };
-        let previous = match stored.previous {
-            Some(p) => format!("{}, {}, {}", hex(&p.hash), hex(p.validator.public_key()), p.key),
-            None => "NULL, NULL, NULL".into(),
-        };
-        self.sql(&format!(
-            "INSERT INTO validator.summaries (validator, epoch, hash, bytes, signer_sig, \
-             previous, previous_validator, previous_epoch) VALUES ({}, {}, {}, {}, {}, {previous})",
-            hex(validator.public_key()),
-            stored.key,
-            hex(&stored.hash),
-            hex(&stored.bytes),
-            hex(&stored.signature),
-        ))
-        .await
-        .unwrap();
-    }
-    async fn set_reference(&self, validator: Hotkey) {
-        let hex: String = validator.public_key().iter().map(|b| format!("{b:02x}")).collect();
-        let mut feed = self.feed().await;
-        diesel::sql_query(format!(
-            "INSERT INTO validator.reference (hotkey) VALUES ('\\x{hex}') \
-             ON CONFLICT (one) DO UPDATE SET hotkey = EXCLUDED.hotkey"
-        ))
-        .execute(&mut feed)
-        .await
-        .unwrap();
-    }
-    async fn load_card(&self, version: u32, body: &str) {
-        let body = body.replace('\'', "''");
-        self.sql(&format!(
-            "INSERT INTO ledger.rate_cards VALUES ({version}, convert_to('{body}', 'UTF8'), 0)"
-        ))
-        .await
-        .unwrap();
-    }
-    fn source(&self, validator: Hotkey) -> PgSource {
-        self.store.source(validator)
     }
 }
 
@@ -302,7 +174,7 @@ impl Settled {
         }
     }
 
-    fn record(&self, request: u128) -> SettlementRecord {
+    pub fn record(&self, request: u128) -> SettlementRecord {
         let charge = |u| Amount::new(Units::new(u));
         // A stream the miner's side broke charges the customer nothing.
         let charged = if self.cut { 0 } else { 1_500 };

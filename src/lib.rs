@@ -1,11 +1,12 @@
 //! What an epoch close reads, shared by the signer (which builds a summary from it) and the
 //! auditor (which rebuilds the summary from the same reads and checks the signer's against it).
 //!
-//! - [`boundary`]: what control's boundary job writes: an epoch's watermark and its work set.
+//! - `boundary` (feature `postgres`): what control's boundary job writes: an epoch's watermark and
+//!   its work set.
 //! - [`source`]: the ledger as one validator sees it ([`source::EpochSource`]): where a close
 //!   starts, the work between two watermarks, the rate cards it cites, and the validator's own
-//!   summaries, verdicts, payout lines and mode A commits. [`store`] is it over Postgres, [`mem`]
-//!   in memory.
+//!   summaries, verdicts, payout lines and mode A commits. `store` is it over Postgres (feature
+//!   `postgres`, for control: a validator links no database client), [`mem`] in memory.
 //! - [`feed`]: the work set in its one encoding, and the work hash a summary carries.
 //! - [`inputs`]: settled work folded into the payout core's `MinerInput`s, pure.
 //! - [`view`]: the chain at the close block as the payout core needs it: metagraph, pool, mode.
@@ -17,6 +18,7 @@
 //! key, the same on every machine.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "postgres")]
 pub mod boundary;
 pub mod close;
 pub mod deploy;
@@ -25,6 +27,7 @@ pub mod inputs;
 pub mod mem;
 pub mod rates;
 pub mod source;
+#[cfg(feature = "postgres")]
 pub mod store;
 pub mod view;
 
@@ -67,6 +70,7 @@ pub enum EpochError {
     Deployment(String),
 }
 
+#[cfg(feature = "postgres")]
 impl From<diesel::result::Error> for EpochError {
     fn from(e: diesel::result::Error) -> Self {
         use diesel::result::DatabaseErrorKind::ExclusionViolation;

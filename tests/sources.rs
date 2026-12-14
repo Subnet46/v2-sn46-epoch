@@ -6,13 +6,15 @@
 
 mod common;
 
+#[cfg(feature = "postgres")]
+use common::TestDb;
 use common::{
-    Ledger, MINER, PRICE, Settled, TestDb, VALIDATOR, audit_like_the_auditor, boundary, chain,
-    close, close_seeded, facts_of, next_epoch, payouts_of, posted_card, summary_of,
+    Ledger, MINER, PRICE, Settled, VALIDATOR, audit_like_the_auditor, boundary, chain, close,
+    close_seeded, facts_of, next_epoch, payouts_of, posted_card, summary_of,
 };
 use sn46_epoch::close::stored_price;
-use sn46_epoch::feed::tile;
-use sn46_epoch::feed::wire::StoredCard;
+#[cfg(feature = "postgres")]
+use sn46_epoch::feed::{tile, wire::StoredCard};
 use sn46_epoch::mem::MemLedger;
 use sn46_epoch::source::{
     Commit, EpochSource, PayoutRow, Predecessor, RATE_CARDS_CITED_MAX, StoredSummary, Verdict,
@@ -37,6 +39,7 @@ macro_rules! contract {
                 super::$case(&sn46_epoch::mem::MemLedger::default()).await;
             })*
         }
+        #[cfg(feature = "postgres")]
         mod postgres {
             $(#[tokio::test(flavor = "multi_thread")]
             async fn $case() {
@@ -722,6 +725,7 @@ async fn a_legacy_chain_is_followed_by_a_first_summary_with_a_work_hash<L: Ledge
 
 /// The work sets are the endpoint's to serve and nobody's to change: the endpoint's own role
 /// cannot, and a close refuses one that was changed anyway.
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tampered_work_set_is_refused() {
     use diesel_async::RunQueryDsl;
@@ -763,6 +767,7 @@ async fn a_tampered_work_set_is_refused() {
 /// What control's handlers read for the two calls that are not a source's own: the work sets
 /// of a range and their bytes in ranges, and the rate files as stored. A validator that puts
 /// the ranges together has the work the source itself reads.
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_endpoint_serves_work_sets_in_byte_ranges_and_rate_files_verbatim() {
     let Some(db) = TestDb::new("the_endpoint_serves").await else { return };
@@ -821,6 +826,7 @@ async fn the_endpoint_serves_work_sets_in_byte_ranges_and_rate_files_verbatim() 
 }
 
 /// A close is bounded by what its work sets state, before their bytes are read.
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 async fn work_sets_that_state_too_much_are_refused_unread() {
     let Some(db) = TestDb::new("work_sets_that_state_too_much").await else { return };
@@ -844,6 +850,7 @@ async fn work_sets_that_state_too_much_are_refused_unread() {
 }
 
 /// A summary with more lines than one INSERT can bind is settled whole, in one transaction.
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_settlement_of_seven_thousand_lines_is_stored_whole() {
     let Some(db) = TestDb::new("a_settlement_of_seven_thousand").await else { return };
@@ -882,6 +889,7 @@ async fn a_settlement_of_seven_thousand_lines_is_stored_whole() {
 
 /// Two deliveries at once, on two connections: one settlement is written, whole; one summary
 /// extends the chain.
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 async fn racing_writes_of_one_validator_store_one_settlement_and_one_tip() {
     let Some(db) = TestDb::new("racing_writes_of_one_validator").await else { return };
@@ -930,6 +938,7 @@ async fn racing_writes_of_one_validator_store_one_settlement_and_one_tip() {
 }
 
 /// The reference validator's summary is a checkpoint only when its settlement is whole.
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_summary_with_part_of_its_payout_lines_is_no_checkpoint() {
     let Some(db) = TestDb::new("a_summary_with_part_of_its_payout").await else { return };
@@ -963,6 +972,7 @@ async fn a_summary_with_part_of_its_payout_lines_is_no_checkpoint() {
 
 /// The lock on a validator's writes, as `store` takes it: a transaction that holds it stands for
 /// a write of that validator in flight.
+#[cfg(feature = "postgres")]
 async fn hold_writes(db: &TestDb, validator: Hotkey) -> diesel_async::AsyncPgConnection {
     use diesel_async::{AsyncConnection, RunQueryDsl};
     let named = [b"sn46/validator-writes/".as_slice(), validator.public_key()].concat();
@@ -980,6 +990,7 @@ async fn hold_writes(db: &TestDb, validator: Hotkey) -> diesel_async::AsyncPgCon
 /// A summary is checked against the start the ledger gives when it is stored: the reference
 /// validator cannot settle a newer checkpoint between the check and the insert. And a write
 /// that cannot get its validator's lock gives up in bounded time, to be asked again.
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_summary_is_checked_against_the_checkpoint_of_the_moment_it_is_stored() {
     use diesel_async::RunQueryDsl;
@@ -1034,6 +1045,7 @@ async fn a_summary_is_checked_against_the_checkpoint_of_the_moment_it_is_stored(
 
 /// A watermark whose work set is not built yet takes no summary: the summaries without a work
 /// set are those a ledger was seeded with.
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_summary_waits_for_its_epochs_work_set() {
     let Some(db) = TestDb::new("a_summary_waits_for_its_epochs").await else { return };
@@ -1060,6 +1072,7 @@ async fn a_summary_waits_for_its_epochs_work_set() {
 
 /// Marking a commit landed answers with the commit landed, or with none: never with a commit
 /// that was journalled while the call ran and is not marked.
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_marked_landed_is_answered_landed_or_not_at_all() {
     let Some(db) = TestDb::new("a_commit_marked_landed").await else { return };
