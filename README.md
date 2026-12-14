@@ -11,16 +11,23 @@ it) and its auditor (which rebuilds the summary from the same reads and checks t
   commits; writes are insert-once and answer with what is stored. `store::Store` is it over
   Postgres on the per-validator schema, with the role of control's ledger endpoint (`sn46_feed`,
   ADR 0026); `mem::MemLedger` in memory for tests; `tests/sources.rs` holds both to one contract.
-- `boundary`: what control's boundary job writes: an epoch's watermark and its work set, under
-  the ledger's epoch lock; every missed boundary, oldest first, on a return after an outage; a
-  work set for a watermark recorded before work sets were.
+- `boundary`: what control's boundary job writes: an epoch's watermark at the journal's top (the
+  ledger's epoch lock is held for reading that top, no longer) and then its work set, built with
+  no lock held; every missed boundary, oldest first, on a return after an outage; no watermark
+  beyond what the reference validator's next close can read (one work set's rows, at most 1,024
+  non-empty sets, above its latest stored summary), so a backlog drains one set per close; a work
+  set for a watermark that waits for one. No summary is stored for an epoch whose work set is
+  not recorded yet.
 - `inputs`: settled work folded into the payout core's `MinerInput`s (pure).
 - `view`: the chain at the close block as the payout core needs it: metagraph, pool, consensus mode.
 - `rates`: the one parser of rate files (the TOML control loads and the ledger keeps):
   `parse_rate_file(body, Reading::Load | Reading::Stored)` gives the card and control's cost
   figures beside it.
 - `feed`: the work set of an epoch in its one bounded encoding (`encode_work`, `decode_work`) and
-  its SHA-256, the work hash a summary carries.
+  its SHA-256, the work hash a summary carries. `feed::wire`: the ledger endpoint's messages, a
+  `Request` and an `Answer` per source method (binary, versioned, bounded, canonical), their
+  routes, and the bytes a request is signed over; control's handlers and the validator's adapter
+  both use them.
 - `deploy::Deployment`: the deployment file every validator process reads (ledger and chain URLs,
   netuid, burn uid, the signer and auditor public keys, key files); its fields are documented in
   `src/deploy.rs`.

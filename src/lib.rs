@@ -51,17 +51,34 @@ pub enum EpochError {
     Unsettled,
     #[error("the summary does not follow the start the ledger gives its epoch")]
     NotTheStart,
+    #[error("other payout lines are stored for this epoch")]
+    OtherPayouts,
+    #[error("the payout lines are not one per line of the validator's summary of the epoch")]
+    NotTheSettlement,
     #[error("a watermark out of order: epochs are recorded as they end, each once")]
     WatermarkOrder,
     #[error("{missed} boundaries to record at once, more than a return after an outage may")]
     Backlog { missed: usize },
+    #[error("the epoch's work set is not recorded yet")]
+    WorkPending,
+    #[error("a work set would hold settlements another work set holds")]
+    WorkOverlap,
     #[error("deployment file: {0}")]
     Deployment(String),
 }
 
 impl From<diesel::result::Error> for EpochError {
     fn from(e: diesel::result::Error) -> Self {
-        Self::Ledger(e.to_string())
+        use diesel::result::DatabaseErrorKind::ExclusionViolation;
+        match &e {
+            // The ledger's own check that no settlement is in two work sets (SQLSTATE 23P01).
+            diesel::result::Error::DatabaseError(ExclusionViolation, info)
+                if info.constraint_name() == Some("epoch_work_disjoint") =>
+            {
+                Self::WorkOverlap
+            }
+            _ => Self::Ledger(e.to_string()),
+        }
     }
 }
 

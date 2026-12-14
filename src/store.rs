@@ -12,7 +12,6 @@ use diesel::prelude::*;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::deadpool::{Object, Pool};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use sn46_hop::crypto::sha256;
 use sn46_ledger::schema::ledger::{rate_cards, settlements};
 use sn46_ledger::schema::validator::{
     audit_verdicts, commits, epoch_payouts, epoch_watermarks, epoch_work, reference, summaries,
@@ -22,17 +21,15 @@ use sn46_types::record::{Body, SpoolRecord};
 use sn46_types::units::{Owed, RateCard, Units};
 
 use crate::EpochError;
-use crate::feed::{WORK_ROWS_MAX, decode_work};
+use crate::feed::wire::{StoredCard, WORK_BYTES_MAX, WORK_SETS_MAX};
+use crate::feed::{WORK_HEADER_LEN, WORK_ROW_LEN, WORK_ROWS_MAX, WorkSet, tile};
 use crate::inputs::Work;
 use crate::rates::{Reading, parse_rate_file};
 use crate::source::{
     CHECKPOINT_LOOKBACK, Commit, Earlier, EpochSource, PayoutLines, PayoutRow, Predecessor,
-    RATE_CARDS_CITED_MAX, StoredSummary, Verdict, Watermark, follows, has_lines, same_payouts,
-    starts_from_checkpoint,
+    RATE_CARDS_CITED_MAX, StoredSummary, Verdict, Watermark, follows, names_its_work, same_payouts,
+    settles, starts_from_checkpoint,
 };
-
-/// The most work sets one close reads: the epochs a lagging validator may cover in one close.
-pub const WORK_SETS_MAX: usize = 1_024;
 
 /// A connection pool to the ledger's database.
 #[derive(Clone)]
@@ -49,6 +46,20 @@ impl std::fmt::Debug for Store {
 /// A `validator.epoch_payouts` row as read: uid, hotkey, claim, credited, carried, dust, idle
 /// count, hash.
 type PayoutTuple = (i32, Vec<u8>, i64, i64, i64, i64, Option<i64>, Vec<u8>);
+
+/// A `validator.epoch_payouts` row as inserted.
+type PayoutValues = (
+    diesel::dsl::Eq<epoch_payouts::validator, Vec<u8>>,
+    diesel::dsl::Eq<epoch_payouts::epoch, i64>,
+    diesel::dsl::Eq<epoch_payouts::uid, i32>,
+    diesel::dsl::Eq<epoch_payouts::hotkey, Vec<u8>>,
+    diesel::dsl::Eq<epoch_payouts::claim, i64>,
+    diesel::dsl::Eq<epoch_payouts::credited, i64>,
+    diesel::dsl::Eq<epoch_payouts::carried, i64>,
+    diesel::dsl::Eq<epoch_payouts::dust_written_off, i64>,
+    diesel::dsl::Eq<epoch_payouts::idle_epochs, Option<i64>>,
+    diesel::dsl::Eq<epoch_payouts::summary_hash, Vec<u8>>,
+);
 
 /// A `validator.summaries` row as read: epoch, hash, bytes, signature, and the predecessor's
 /// validator, epoch and hash.
@@ -72,8 +83,29 @@ const SUMMARY_COLUMNS: (
     summaries::previous,
 );
 
-/// A `validator.epoch_work` row as read: from, to, row count, blob, SHA-256.
-type WorkSetRow = (i64, i64, i64, Vec<u8>, Vec<u8>);
+/// A `validator.epoch_work` row as read: epoch, from, to, row count, SHA-256, length in bytes.
+type WorkSetRow = (i64, i64, i64, i64, Vec<u8>, i32);
+
+diesel::define_sql_function! {
+    fn octet_length(bytes: diesel::sql_types::Bytea) -> diesel::sql_types::Integer;
+}
+diesel::define_sql_function! {
+    /// Postgres's `substring(bytea, start, count)`, `start` counted from 1.
+    fn substring(bytes: diesel::sql_types::Bytea, start: diesel::sql_types::Integer,
+                 count: diesel::sql_types::Integer) -> diesel::sql_types::Bytea;
+}
+
+fn work_set(row: WorkSetRow) -> Result<WorkSet, EpochError> {
+    let (key, from_seq, to_seq, rows, hash, len) = row;
+    Ok(WorkSet {
+        key,
+        from_seq: units(from_seq)?,
+        to_seq: units(to_seq)?,
+        rows: units(rows)?,
+        sha256: hash32(&hash)?,
+        len: units(i64::from(len))?,
+    })
+}
 
 fn hash32(bytes: &[u8]) -> Result<[u8; 32], EpochError> {
     bytes.try_into().map_err(|_| EpochError::Corrupt("a hash is not 32 bytes"))
@@ -143,35 +175,6 @@ pub(crate) async fn watermark(
     Ok(Some(Watermark { to_seq: units(to_seq)?, work_recorded: work.is_some() }))
 }
 
-/// The work of the work sets `sets` (ascending by epoch), which must tile `(from_seq, to_seq]`
-/// and each match its stored hash and row count.
-fn tiled(sets: Vec<WorkSetRow>, from_seq: u64, to_seq: u64) -> Result<Vec<Work>, EpochError> {
-    let mut work = Vec::new();
-    let mut covered = from_seq;
-    for (from, to, rows, blob, hash) in sets {
-        if units(from)? != covered {
-            return Err(EpochError::Corrupt("the work sets do not tile the range of the close"));
-        }
-        if sha256(&blob) != hash32(&hash)? {
-            return Err(EpochError::Corrupt("a work set does not match its hash"));
-        }
-        let set =
-            decode_work(&blob).map_err(|_| EpochError::Corrupt("a work set does not read"))?;
-        if i64::try_from(set.len()).ok() != Some(rows) {
-            return Err(EpochError::Corrupt("a work set does not hold the rows it states"));
-        }
-        if work.len().saturating_add(set.len()) > WORK_ROWS_MAX {
-            return Err(EpochError::Range("more settlements in one close than it reads"));
-        }
-        work.extend(set);
-        covered = units(to)?;
-    }
-    if covered != to_seq {
-        return Err(EpochError::Corrupt("the work sets do not tile the range of the close"));
-    }
-    Ok(work)
-}
-
 impl Store {
     /// A pool of at most `max` connections to `url`. Connects lazily.
     pub fn connect(url: &str, max: usize) -> Result<Self, EpochError> {
@@ -206,110 +209,350 @@ impl PgSource {
         self.validator.public_key().to_vec()
     }
 
-    async fn summary_of(
-        &self,
-        whose: Hotkey,
-        key: i64,
-    ) -> Result<Option<StoredSummary>, EpochError> {
+    /// The recorded work sets inside `(from_seq, to_seq]` that hold settlements, ascending by
+    /// epoch, without their bytes: what the endpoint lists for a close. None for a range from
+    /// before work sets were recorded. The set of an epoch that covers no settlement is not
+    /// listed: it lies on an edge of other closes' ranges as much as inside this one, and adds
+    /// nothing to any.
+    pub async fn work_sets(&self, from_seq: u64, to_seq: u64) -> Result<Vec<WorkSet>, EpochError> {
         let mut c = self.store.conn().await?;
-        let found: Option<SummaryRow> = summaries::table
-            .filter(summaries::validator.eq(whose.public_key().to_vec()))
-            .filter(summaries::epoch.eq(key))
-            .select(SUMMARY_COLUMNS)
+        let sets: Vec<WorkSetRow> = epoch_work::table
+            .filter(epoch_work::from_seq.ge(signed(from_seq, "watermark")?))
+            .filter(epoch_work::to_seq.le(signed(to_seq, "watermark")?))
+            .filter(epoch_work::to_seq.gt(epoch_work::from_seq))
+            .order(epoch_work::epoch.asc())
+            .select((
+                epoch_work::epoch,
+                epoch_work::from_seq,
+                epoch_work::to_seq,
+                epoch_work::rows_count,
+                epoch_work::sha256,
+                octet_length(epoch_work::blob),
+            ))
+            // One more than a close reads, so a longer range is seen and refused.
+            .limit(i64::try_from(WORK_SETS_MAX).unwrap_or(i64::MAX).saturating_add(1))
+            .load(&mut c)
+            .await?;
+        if sets.len() > WORK_SETS_MAX {
+            return Err(EpochError::Range("more work sets in one close than it reads"));
+        }
+        sets.into_iter().map(work_set).collect()
+    }
+
+    /// At most `len` bytes of the work set of epoch `key` from `offset`: what the endpoint
+    /// serves a range of. Empty past its end, or when no work set is recorded for the epoch.
+    pub async fn work_bytes(&self, key: i64, offset: u64, len: u32) -> Result<Vec<u8>, EpochError> {
+        let start = offset.checked_add(1).and_then(|start| i32::try_from(start).ok());
+        let start = start.ok_or(EpochError::Range("work set offset"))?;
+        let count = i32::try_from(len.min(WORK_BYTES_MAX)).unwrap_or(i32::MAX);
+        let mut c = self.store.conn().await?;
+        let found: Option<Vec<u8>> = epoch_work::table
+            .filter(epoch_work::epoch.eq(key))
+            .select(substring(epoch_work::blob, start, count))
             .first(&mut c)
             .await
             .optional()?;
-        found.map(stored).transpose()
+        Ok(found.unwrap_or_default())
     }
 
-    /// `whose` latest summaries before epoch `key`, latest first, at most `limit`.
-    async fn summaries_before(
+    /// The rate files stored under `versions`, verbatim, ascending by version: what the endpoint
+    /// answers, and the validator reads. `version = ANY(...)`, never every card (the price check
+    /// loads a version an epoch per cost-plus model, so the table only grows).
+    pub async fn rate_card_bodies(
         &self,
-        whose: Hotkey,
+        versions: &[RateVersion],
+    ) -> Result<Vec<StoredCard>, EpochError> {
+        if versions.len() > RATE_CARDS_CITED_MAX {
+            return Err(EpochError::TooManyCards { cited: versions.len() });
+        }
+        if versions.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The column is a positive `INTEGER`: a version past it is one the ledger cannot hold.
+        let wanted: Vec<i32> =
+            versions.iter().filter_map(|version| i32::try_from(version.get()).ok()).collect();
+        let mut c = self.store.conn().await?;
+        let stored: Vec<(i32, Vec<u8>)> = rate_cards::table
+            .filter(rate_cards::version.eq_any(wanted))
+            .order(rate_cards::version.asc())
+            .select((rate_cards::version, rate_cards::body))
+            .load(&mut c)
+            .await?;
+        debug_assert!(stored.len() <= versions.len(), "one card per version");
+        let card = |(version, body): (i32, Vec<u8>)| {
+            let version =
+                u32::try_from(version).map_err(|_| EpochError::Corrupt("rate version"))?;
+            Ok(StoredCard { version: RateVersion::new(version), body })
+        };
+        stored.into_iter().map(card).collect()
+    }
+
+    /// One payout line as inserted. Ten columns: see [`INSERT_LINES_MAX`].
+    fn payout_values(
+        &self,
         key: i64,
-        limit: usize,
-    ) -> Result<Vec<StoredSummary>, EpochError> {
-        let mut c = self.store.conn().await?;
-        let found: Vec<SummaryRow> = summaries::table
-            .filter(summaries::validator.eq(whose.public_key().to_vec()))
-            .filter(summaries::epoch.lt(key))
-            .order(summaries::epoch.desc())
-            .select(SUMMARY_COLUMNS)
-            .limit(i64::try_from(limit).unwrap_or(1))
-            .load(&mut c)
-            .await?;
-        found.into_iter().map(stored).collect()
-    }
-
-    async fn payouts_of(&self, whose: Hotkey, key: i64) -> Result<PayoutLines, EpochError> {
-        let mut c = self.store.conn().await?;
-        let rows: Vec<PayoutTuple> = epoch_payouts::table
-            .filter(epoch_payouts::validator.eq(whose.public_key().to_vec()))
-            .filter(epoch_payouts::epoch.eq(key))
-            .order(epoch_payouts::hotkey.asc())
-            .select((
-                epoch_payouts::uid,
-                epoch_payouts::hotkey,
-                epoch_payouts::claim,
-                epoch_payouts::credited,
-                epoch_payouts::carried,
-                epoch_payouts::dust_written_off,
-                epoch_payouts::idle_epochs,
-                epoch_payouts::summary_hash,
-            ))
-            .load(&mut c)
-            .await?;
-        rows.into_iter().map(payout_line).collect()
-    }
-
-    /// The reference validator's latest settled summary before `key` (one with no lines is
-    /// settled by itself), among its last [`CHECKPOINT_LOOKBACK`]. None for the reference itself.
-    async fn checkpoint(&self, key: i64) -> Result<Option<(Hotkey, StoredSummary)>, EpochError> {
-        let mut c = self.store.conn().await?;
-        let named: Option<Vec<u8>> =
-            reference::table.select(reference::hotkey).first(&mut c).await.optional()?;
-        drop(c);
-        let Some(named) = named else { return Ok(None) };
-        let named = hotkey(&named)?;
-        if named == self.validator {
-            return Ok(None);
-        }
-        for summary in self.summaries_before(named, key, CHECKPOINT_LOOKBACK).await? {
-            let lines = self.payouts_of(named, summary.key).await?;
-            if lines.iter().any(|(hash, _)| *hash == summary.hash) || !has_lines(&summary)? {
-                return Ok(Some((named, summary)));
-            }
-        }
-        Ok(None)
-    }
-
-    async fn earlier(&self, whose: Hotkey, summary: StoredSummary) -> Result<Earlier, EpochError> {
-        let mut c = self.store.conn().await?;
-        let recorded = watermark(&mut c, summary.key).await?;
-        drop(c);
-        let to_seq =
-            recorded.ok_or(EpochError::Corrupt("a stored summary without its watermark"))?.to_seq;
-        let payouts = self.payouts_of(whose, summary.key).await?;
-        Ok(Earlier { validator: whose, summary, to_seq, payouts })
+        summary_hash: &[u8; 32],
+        r: &PayoutRow,
+    ) -> Result<PayoutValues, EpochError> {
+        Ok((
+            epoch_payouts::validator.eq(self.me()),
+            epoch_payouts::epoch.eq(key),
+            epoch_payouts::uid.eq(i32::from(r.uid.get())),
+            epoch_payouts::hotkey.eq(r.hotkey.public_key().to_vec()),
+            epoch_payouts::claim.eq(signed(r.claim.units().get(), "claim")?),
+            epoch_payouts::credited.eq(signed(r.credited.get(), "credited")?),
+            epoch_payouts::carried.eq(signed(r.carried.units().get(), "carried")?),
+            epoch_payouts::dust_written_off.eq(signed(r.dust_written_off.units().get(), "dust")?),
+            epoch_payouts::idle_epochs.eq(r.idle_epochs.map(i64::from)),
+            epoch_payouts::summary_hash.eq(summary_hash.to_vec()),
+        ))
     }
 
     async fn commit(&self, key: i64) -> Result<Option<Commit>, EpochError> {
         let mut c = self.store.conn().await?;
-        let found: Option<(Vec<u8>, i64, Option<i64>)> = commits::table
+        let found: Option<CommitRow> = commits::table
             .filter(commits::validator.eq(self.me()))
             .filter(commits::epoch.eq(key))
             .select((commits::row_hash, commits::reveal_round, commits::commit_block))
             .first(&mut c)
             .await
             .optional()?;
-        let Some((row_hash, reveal_round, block)) = found else { return Ok(None) };
-        Ok(Some(Commit {
-            key,
-            row_hash: hash32(&row_hash)?,
-            reveal_round: units(reveal_round)?,
-            commit_block: block.map(units).transpose()?,
-        }))
+        found.map(|row| commit_of(key, row)).transpose()
     }
+}
+
+/// A `validator.commits` row as read: row hash, reveal round, landing block.
+type CommitRow = (Vec<u8>, i64, Option<i64>);
+
+fn commit_of(key: i64, row: CommitRow) -> Result<Commit, EpochError> {
+    let (row_hash, reveal_round, block) = row;
+    Ok(Commit {
+        key,
+        row_hash: hash32(&row_hash)?,
+        reveal_round: units(reveal_round)?,
+        commit_block: block.map(units).transpose()?,
+    })
+}
+
+async fn summary_of(
+    c: &mut AsyncPgConnection,
+    whose: Hotkey,
+    key: i64,
+) -> Result<Option<StoredSummary>, EpochError> {
+    let found: Option<SummaryRow> = summaries::table
+        .filter(summaries::validator.eq(whose.public_key().to_vec()))
+        .filter(summaries::epoch.eq(key))
+        .select(SUMMARY_COLUMNS)
+        .first(c)
+        .await
+        .optional()?;
+    found.map(stored).transpose()
+}
+
+/// `whose` latest summaries before epoch `key`, latest first, at most `limit`.
+async fn summaries_before(
+    c: &mut AsyncPgConnection,
+    whose: Hotkey,
+    key: i64,
+    limit: usize,
+) -> Result<Vec<StoredSummary>, EpochError> {
+    let found: Vec<SummaryRow> = summaries::table
+        .filter(summaries::validator.eq(whose.public_key().to_vec()))
+        .filter(summaries::epoch.lt(key))
+        .order(summaries::epoch.desc())
+        .select(SUMMARY_COLUMNS)
+        .limit(i64::try_from(limit).unwrap_or(1))
+        .load(c)
+        .await?;
+    found.into_iter().map(stored).collect()
+}
+
+/// The reference validator, when one is named.
+async fn reference_validator(c: &mut AsyncPgConnection) -> Result<Option<Hotkey>, EpochError> {
+    let named: Option<Vec<u8>> =
+        reference::table.select(reference::hotkey).first(c).await.optional()?;
+    named.as_deref().map(hotkey).transpose()
+}
+
+/// The latest settled summary before `key` of the reference validator `named` (one with no
+/// lines is settled by itself), among its last [`CHECKPOINT_LOOKBACK`].
+async fn checkpoint(
+    c: &mut AsyncPgConnection,
+    named: Hotkey,
+    key: i64,
+) -> Result<Option<StoredSummary>, EpochError> {
+    for summary in summaries_before(c, named, key, CHECKPOINT_LOOKBACK).await? {
+        let lines = payout_lines(c, named, summary.key).await?;
+        if settles(&summary, &lines)? {
+            return Ok(Some(summary));
+        }
+    }
+    Ok(None)
+}
+
+async fn earlier(
+    c: &mut AsyncPgConnection,
+    whose: Hotkey,
+    summary: StoredSummary,
+) -> Result<Earlier, EpochError> {
+    let recorded = watermark(c, summary.key).await?;
+    let to_seq =
+        recorded.ok_or(EpochError::Corrupt("a stored summary without its watermark"))?.to_seq;
+    let payouts = payout_lines(c, whose, summary.key).await?;
+    Ok(Earlier { validator: whose, summary, to_seq, payouts })
+}
+
+/// [`EpochSource::start`] for validator `me` while `named` is the reference validator.
+async fn start_of(
+    c: &mut AsyncPgConnection,
+    me: Hotkey,
+    key: i64,
+    named: Option<Hotkey>,
+) -> Result<Option<Earlier>, EpochError> {
+    // A stored close keeps the start it was built from, whatever was settled or named since.
+    if let Some(mine) = summary_of(c, me, key).await? {
+        let Some(named) = mine.previous else { return Ok(None) };
+        let found = summary_of(c, named.validator, named.key).await?;
+        let summary = found
+            .filter(|summary| summary.hash == named.hash)
+            .ok_or(EpochError::Corrupt("a stored summary's predecessor is not stored"))?;
+        return earlier(c, named.validator, summary).await.map(Some);
+    }
+    let own = summaries_before(c, me, key, 1).await?.pop();
+    // The reference starts from its own chain only.
+    let checkpoint = match named.filter(|named| *named != me) {
+        Some(named) => checkpoint(c, named, key).await?.map(|summary| (named, summary)),
+        None => None,
+    };
+    let checked = checkpoint.as_ref().map(|(_, summary)| summary);
+    let from_reference = starts_from_checkpoint(own.as_ref(), checked);
+    match (own, checkpoint) {
+        (_, Some((named, check))) if from_reference => earlier(c, named, check).await.map(Some),
+        (Some(own), _) => earlier(c, me, own).await.map(Some),
+        (None, _) => Ok(None),
+    }
+}
+
+/// `whose` payout lines of epoch `key`, ascending by hotkey.
+async fn payout_lines(
+    conn: &mut AsyncPgConnection,
+    whose: Hotkey,
+    key: i64,
+) -> Result<PayoutLines, EpochError> {
+    let rows: Vec<PayoutTuple> = epoch_payouts::table
+        .filter(epoch_payouts::validator.eq(whose.public_key().to_vec()))
+        .filter(epoch_payouts::epoch.eq(key))
+        .order(epoch_payouts::hotkey.asc())
+        .select((
+            epoch_payouts::uid,
+            epoch_payouts::hotkey,
+            epoch_payouts::claim,
+            epoch_payouts::credited,
+            epoch_payouts::carried,
+            epoch_payouts::dust_written_off,
+            epoch_payouts::idle_epochs,
+            epoch_payouts::summary_hash,
+        ))
+        .load(conn)
+        .await?;
+    rows.into_iter().map(payout_line).collect()
+}
+
+/// One INSERT carries at most this many payout lines: ten bound columns each, under Postgres's
+/// 65,535 parameters.
+const INSERT_LINES_MAX: usize = 2_048;
+
+// The queued advisory locks return `void`, which diesel cannot type: called as `... IS NULL`, a
+// boolean Postgres evaluates only once the lock is granted (as the ledger calls its own).
+diesel::define_sql_function! {
+    fn pg_advisory_xact_lock(key: diesel::sql_types::BigInt)
+        -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+}
+diesel::define_sql_function! {
+    fn pg_advisory_xact_lock_shared(key: diesel::sql_types::BigInt)
+        -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+}
+diesel::define_sql_function! {
+    fn set_config(name: diesel::sql_types::Text, value: diesel::sql_types::Text,
+                  local: diesel::sql_types::Bool) -> diesel::sql_types::Text;
+}
+
+/// How long a wait for a lock may last in a transaction of this crate (Postgres
+/// `lock_timeout`), as the ledger's own: a write that stalls holds up the writes behind it for
+/// this long and no longer, each then answering [`EpochError::Ledger`], which a caller retries.
+pub(crate) const LOCK_WAIT: &str = "10s";
+
+/// Bounds every lock wait of this transaction by [`LOCK_WAIT`].
+pub(crate) async fn bound_lock_waits(conn: &mut AsyncPgConnection) -> Result<(), EpochError> {
+    let _: String =
+        diesel::select(set_config("lock_timeout", LOCK_WAIT, true)).get_result(conn).await?;
+    Ok(())
+}
+
+/// A lock wait that ran out (SQLSTATE 55P03), named; anything else as it is.
+pub(crate) fn busy(error: diesel::result::Error) -> EpochError {
+    match &error {
+        diesel::result::Error::DatabaseError(_, info)
+            if info.message().contains("lock timeout") =>
+        {
+            EpochError::Ledger("busy: a lock was not granted in time, ask again".into())
+        }
+        _ => error.into(),
+    }
+}
+
+/// The key of the lock on one validator's writes: the first 64 bits of the SHA-256 of a tag and
+/// the hotkey.
+fn writes_key(validator: Hotkey) -> i64 {
+    let named = [b"sn46/validator-writes/".as_slice(), validator.public_key()].concat();
+    let digest = sn46_hop::crypto::sha256(&named);
+    i64::from_be_bytes(*digest.first_chunk::<8>().unwrap_or(&[0; 8]))
+}
+
+/// Takes, for this transaction, the lock under which one validator's summaries, payout lines
+/// and verdicts are written: a write checks what is stored and then inserts, and two of them
+/// (a retry racing the first, two controls) must not both pass the check. The wait is bounded
+/// ([`LOCK_WAIT`]).
+pub(crate) async fn lock_writes(
+    conn: &mut AsyncPgConnection,
+    validator: Hotkey,
+) -> Result<(), EpochError> {
+    bound_lock_waits(conn).await?;
+    let lock = pg_advisory_xact_lock(writes_key(validator)).is_null();
+    let _: bool = diesel::select(lock).get_result(conn).await.map_err(busy)?;
+    Ok(())
+}
+
+/// Holds off, for this transaction, the writes of another validator (the reference): what a
+/// summary is checked against, its latest settled summary, stays as it is until the summary is
+/// stored. Shared, so the validators that start from it do not wait for each other.
+async fn hold_writes_of(conn: &mut AsyncPgConnection, other: Hotkey) -> Result<(), EpochError> {
+    let lock = pg_advisory_xact_lock_shared(writes_key(other)).is_null();
+    let _: bool = diesel::select(lock).get_result(conn).await.map_err(busy)?;
+    Ok(())
+}
+
+async fn insert_summary(
+    c: &mut AsyncPgConnection,
+    me: Hotkey,
+    summary: &StoredSummary,
+) -> Result<(), EpochError> {
+    let previous = summary.previous;
+    diesel::insert_into(summaries::table)
+        .values((
+            summaries::validator.eq(me.public_key().to_vec()),
+            summaries::epoch.eq(summary.key),
+            summaries::hash.eq(summary.hash.to_vec()),
+            summaries::bytes.eq(&summary.bytes),
+            summaries::signer_sig.eq(&summary.signature),
+            // All three or none.
+            summaries::previous_validator.eq(previous.map(|p| p.validator.public_key().to_vec())),
+            summaries::previous_epoch.eq(previous.map(|p| p.key)),
+            summaries::previous.eq(previous.map(|p| p.hash.to_vec())),
+        ))
+        .execute(c)
+        .await?;
+    Ok(())
 }
 
 fn payout_line(row: PayoutTuple) -> Result<([u8; 32], PayoutRow), EpochError> {
@@ -336,129 +579,134 @@ impl EpochSource for PgSource {
     }
 
     async fn start(&self, key: i64) -> Result<Option<Earlier>, EpochError> {
-        // A stored close keeps the start it was built from, whatever was settled or named since.
-        if let Some(mine) = self.summary_of(self.validator, key).await? {
-            let Some(named) = mine.previous else { return Ok(None) };
-            let found = self.summary_of(named.validator, named.key).await?;
-            let summary = found
-                .filter(|summary| summary.hash == named.hash)
-                .ok_or(EpochError::Corrupt("a stored summary's predecessor is not stored"))?;
-            return self.earlier(named.validator, summary).await.map(Some);
-        }
-        let own = self.summaries_before(self.validator, key, 1).await?.pop();
-        let checkpoint = self.checkpoint(key).await?;
-        let checked = checkpoint.as_ref().map(|(_, summary)| summary);
-        let from_reference = starts_from_checkpoint(own.as_ref(), checked);
-        match (own, checkpoint) {
-            (_, Some((named, check))) if from_reference => {
-                self.earlier(named, check).await.map(Some)
-            }
-            (Some(own), _) => self.earlier(self.validator, own).await.map(Some),
-            (None, _) => Ok(None),
-        }
+        let mut c = self.store.conn().await?;
+        let named = reference_validator(&mut c).await?;
+        start_of(&mut c, self.validator, key, named).await
     }
 
     async fn work(&self, from_seq: u64, to_seq: u64) -> Result<Vec<Work>, EpochError> {
         debug_assert!(from_seq <= to_seq, "watermarks never run backwards");
+        let listed = self.work_sets(from_seq, to_seq).await?;
         let mut c = self.store.conn().await?;
-        let sets: Vec<WorkSetRow> = epoch_work::table
-            .filter(epoch_work::from_seq.ge(signed(from_seq, "watermark")?))
-            .filter(epoch_work::to_seq.le(signed(to_seq, "watermark")?))
-            .order(epoch_work::epoch.asc())
-            .select((
-                epoch_work::from_seq,
-                epoch_work::to_seq,
-                epoch_work::rows_count,
-                epoch_work::blob,
-                epoch_work::sha256,
-            ))
-            // One more than a close reads, so a longer range is seen and refused.
-            .limit(i64::try_from(WORK_SETS_MAX).unwrap_or(i64::MAX).saturating_add(1))
-            .load(&mut c)
-            .await?;
-        if sets.len() > WORK_SETS_MAX {
-            return Err(EpochError::Range("more work sets in one close than it reads"));
-        }
-        if sets.is_empty() {
+        if listed.is_empty() {
             // No work set in the range: epochs from before they were recorded.
             return settled_work(&mut c, from_seq, to_seq).await;
         }
-        tiled(sets, from_seq, to_seq)
+        // Bounded by what the sets state before a byte of them is read: the rows of the
+        // whole range, and each set as long as its rows make it.
+        let rows = listed.iter().fold(0u64, |sum, set| sum.saturating_add(set.rows));
+        if rows > WORK_ROWS_MAX as u64 {
+            return Err(EpochError::Range("more settlements in one close than it reads"));
+        }
+        let sized = |set: &WorkSet| {
+            (WORK_HEADER_LEN as u64).saturating_add(set.rows.saturating_mul(WORK_ROW_LEN as u64))
+        };
+        if listed.iter().any(|set| set.len != sized(set)) {
+            return Err(EpochError::Corrupt("a work set does not hold the rows it states"));
+        }
+        let mut sets = Vec::with_capacity(listed.len());
+        for set in listed {
+            let blob: Vec<u8> = epoch_work::table
+                .filter(epoch_work::epoch.eq(set.key))
+                .select(epoch_work::blob)
+                .first(&mut c)
+                .await?;
+            sets.push((set, blob));
+        }
+        tile(&sets, from_seq, to_seq)
     }
 
-    /// `version = ANY(...)`: the cards a close cites, never every card (the price check loads a
-    /// version an epoch per cost-plus model, so the table only grows).
     async fn rate_cards(&self, versions: &[RateVersion]) -> Result<Vec<RateCard>, EpochError> {
-        if versions.len() > RATE_CARDS_CITED_MAX {
-            return Err(EpochError::TooManyCards { cited: versions.len() });
-        }
-        if versions.is_empty() {
-            return Ok(Vec::new());
-        }
-        // The column is a positive `INTEGER`: a version past it is one the ledger cannot hold.
-        let wanted: Vec<i32> =
-            versions.iter().filter_map(|version| i32::try_from(version.get()).ok()).collect();
-        let mut c = self.store.conn().await?;
-        let bodies: Vec<Vec<u8>> = rate_cards::table
-            .filter(rate_cards::version.eq_any(wanted))
-            .order(rate_cards::version.asc())
-            .select(rate_cards::body)
-            .load(&mut c)
-            .await?;
-        debug_assert!(bodies.len() <= versions.len(), "one card per version");
-        bodies.iter().map(|b| Ok(*parse_rate_file(b, Reading::Stored)?.card())).collect()
+        let stored = self.rate_card_bodies(versions).await?;
+        stored.iter().map(|c| Ok(*parse_rate_file(&c.body, Reading::Stored)?.card())).collect()
     }
 
     async fn store_summary(&self, summary: &StoredSummary) -> Result<StoredSummary, EpochError> {
-        if let Some(kept) = self.summary_at(summary.key).await? {
-            return Ok(kept);
-        }
-        follows(summary, self.start(summary.key).await?.as_ref())?;
-        let previous = summary.previous;
+        let me = self.validator;
         let mut c = self.store.conn().await?;
-        diesel::insert_into(summaries::table)
-            .values((
-                summaries::validator.eq(self.me()),
-                summaries::epoch.eq(summary.key),
-                summaries::hash.eq(summary.hash.to_vec()),
-                summaries::bytes.eq(&summary.bytes),
-                summaries::signer_sig.eq(&summary.signature),
-                // All three or none.
-                summaries::previous_validator
-                    .eq(previous.map(|p| p.validator.public_key().to_vec())),
-                summaries::previous_epoch.eq(previous.map(|p| p.key)),
-                summaries::previous.eq(previous.map(|p| p.hash.to_vec())),
-            ))
-            .on_conflict_do_nothing()
-            .execute(&mut c)
-            .await?;
-        drop(c);
-        self.summary_at(summary.key).await?.ok_or(EpochError::Corrupt("summary vanished"))
+        // Checked and stored in one step: under this validator's lock nothing of its own is
+        // stored meanwhile, and READ COMMITTED reads what was committed before each lock.
+        c.build_transaction()
+            .read_committed()
+            .run(async |c| {
+                lock_writes(c, me).await?;
+                if let Some(kept) = summary_of(c, me, summary.key).await? {
+                    return Ok(kept);
+                }
+                // A chain grows at its tip: a later summary already covers this epoch's work.
+                let tip = summaries_before(c, me, i64::MAX, 1).await?.pop();
+                if tip.is_some_and(|tip| tip.key > summary.key) {
+                    return Err(EpochError::NotTheStart);
+                }
+                let mark = watermark(c, summary.key).await?;
+                if !mark.is_some_and(|mark| mark.work_recorded) {
+                    return Err(EpochError::WorkPending);
+                }
+                names_its_work(summary, mark)?;
+                // The start is the one the ledger gives now: the reference validator cannot
+                // settle a newer checkpoint between this check and the insert.
+                let named = reference_validator(c).await?;
+                if let Some(named) = named.filter(|named| *named != me) {
+                    hold_writes_of(c, named).await?;
+                }
+                follows(summary, start_of(c, me, summary.key, named).await?.as_ref())?;
+                insert_summary(c, me, summary).await?;
+                Ok(summary.clone())
+            })
+            .await
     }
 
     async fn summary_at(&self, key: i64) -> Result<Option<StoredSummary>, EpochError> {
-        self.summary_of(self.validator, key).await
+        summary_of(&mut *self.store.conn().await?, self.validator, key).await
     }
 
     async fn latest_summary(&self) -> Result<Option<StoredSummary>, EpochError> {
-        Ok(self.summaries_before(self.validator, i64::MAX, 1).await?.pop())
+        let mut c = self.store.conn().await?;
+        Ok(summaries_before(&mut c, self.validator, i64::MAX, 1).await?.pop())
     }
 
-    async fn insert_verdict(&self, v: &Verdict, now_ms: u64) -> Result<(), EpochError> {
+    async fn insert_verdict(&self, v: &Verdict, at_ms: u64) -> Result<Verdict, EpochError> {
+        let (me, at) = (self.me(), signed(at_ms, "time")?);
         let mut c = self.store.conn().await?;
-        diesel::insert_into(audit_verdicts::table)
-            .values((
-                audit_verdicts::validator.eq(self.me()),
-                audit_verdicts::epoch.eq(v.key),
-                audit_verdicts::hash.eq(v.hash.to_vec()),
-                audit_verdicts::ok.eq(v.ok),
-                audit_verdicts::reason.eq(&v.reason),
-                audit_verdicts::auditor_sig.eq(&v.signature),
-                audit_verdicts::at_ms.eq(signed(now_ms, "time")?),
-            ))
-            .execute(&mut c)
-            .await?;
-        Ok(())
+        c.build_transaction()
+            .read_committed()
+            .run(async |c| {
+                lock_writes(c, self.validator).await?;
+                let latest: Option<(bool, String, Vec<u8>, i64)> = audit_verdicts::table
+                    .filter(audit_verdicts::validator.eq(&me))
+                    .filter(audit_verdicts::epoch.eq(v.key))
+                    .filter(audit_verdicts::hash.eq(v.hash.to_vec()))
+                    .order(audit_verdicts::id.desc())
+                    .select((
+                        audit_verdicts::ok,
+                        audit_verdicts::reason,
+                        audit_verdicts::auditor_sig,
+                        audit_verdicts::at_ms,
+                    ))
+                    .first(c)
+                    .await
+                    .optional()?;
+                // Only a newer verdict is appended: a retry or a late delivery changes nothing.
+                if let Some((ok, reason, signature, stored_at)) = latest
+                    && at <= stored_at
+                {
+                    return Ok(Verdict { key: v.key, hash: v.hash, ok, reason, signature });
+                }
+                diesel::insert_into(audit_verdicts::table)
+                    .values((
+                        audit_verdicts::validator.eq(&me),
+                        audit_verdicts::epoch.eq(v.key),
+                        audit_verdicts::hash.eq(v.hash.to_vec()),
+                        audit_verdicts::ok.eq(v.ok),
+                        audit_verdicts::reason.eq(&v.reason),
+                        audit_verdicts::auditor_sig.eq(&v.signature),
+                        audit_verdicts::at_ms.eq(at),
+                    ))
+                    .execute(c)
+                    .await?;
+                Ok(v.clone())
+            })
+            .await
     }
 
     async fn verdict(&self, key: i64, hash: &[u8; 32]) -> Result<Option<Verdict>, EpochError> {
@@ -481,67 +729,96 @@ impl EpochSource for PgSource {
         summary_hash: &[u8; 32],
         rows: &[PayoutRow],
     ) -> Result<PayoutLines, EpochError> {
-        let values = rows
-            .iter()
-            .map(|r| {
-                Ok((
-                    epoch_payouts::validator.eq(self.me()),
-                    epoch_payouts::epoch.eq(key),
-                    epoch_payouts::uid.eq(i32::from(r.uid.get())),
-                    epoch_payouts::hotkey.eq(r.hotkey.public_key().to_vec()),
-                    epoch_payouts::claim.eq(signed(r.claim.units().get(), "claim")?),
-                    epoch_payouts::credited.eq(signed(r.credited.get(), "credited")?),
-                    epoch_payouts::carried.eq(signed(r.carried.units().get(), "carried")?),
-                    epoch_payouts::dust_written_off
-                        .eq(signed(r.dust_written_off.units().get(), "dust")?),
-                    epoch_payouts::idle_epochs.eq(r.idle_epochs.map(i64::from)),
-                    epoch_payouts::summary_hash.eq(summary_hash.to_vec()),
-                ))
-            })
-            .collect::<Result<Vec<_>, EpochError>>()?;
+        let mut lines: PayoutLines = rows.iter().map(|row| (*summary_hash, *row)).collect();
+        lines.sort_unstable_by_key(|(_, row)| row.hotkey);
+        let whole = match self.summary_at(key).await? {
+            Some(summary) => summary.hash == *summary_hash && settles(&summary, &lines)?,
+            None => false,
+        };
+        let values = rows.iter().map(|row| self.payout_values(key, summary_hash, row));
+        let values = values.collect::<Result<Vec<_>, EpochError>>()?;
         let mut c = self.store.conn().await?;
-        diesel::insert_into(epoch_payouts::table)
-            .values(values)
-            .on_conflict_do_nothing()
-            .execute(&mut c)
-            .await?;
-        drop(c);
-        // A rerun after a crash finds its own lines; anything else is a conflict, never success.
-        same_payouts(self.payout_rows(key).await?, summary_hash, rows)
+        // The whole settlement or none of it, once: a rerun after a crash finds its own lines;
+        // anything else stored is a conflict, never added to.
+        c.build_transaction()
+            .read_committed()
+            .run(async |c| {
+                lock_writes(c, self.validator).await?;
+                let stored = payout_lines(c, self.validator, key).await?;
+                if !stored.is_empty() {
+                    return same_payouts(stored, summary_hash, rows);
+                }
+                if !whole {
+                    return Err(EpochError::NotTheSettlement);
+                }
+                for chunk in values.chunks(INSERT_LINES_MAX) {
+                    diesel::insert_into(epoch_payouts::table).values(chunk).execute(c).await?;
+                }
+                Ok(lines)
+            })
+            .await
     }
 
     async fn payout_rows(&self, key: i64) -> Result<PayoutLines, EpochError> {
-        self.payouts_of(self.validator, key).await
+        payout_lines(&mut *self.store.conn().await?, self.validator, key).await
     }
 
     async fn record_commit(&self, commit: &Commit) -> Result<Commit, EpochError> {
+        let values = (
+            commits::validator.eq(self.me()),
+            commits::epoch.eq(commit.key),
+            commits::row_hash.eq(commit.row_hash.to_vec()),
+            commits::reveal_round.eq(signed(commit.reveal_round, "reveal round")?),
+        );
         let mut c = self.store.conn().await?;
-        // Journalled before it is sent: where it landed is marked later.
-        diesel::insert_into(commits::table)
-            .values((
-                commits::validator.eq(self.me()),
-                commits::epoch.eq(commit.key),
-                commits::row_hash.eq(commit.row_hash.to_vec()),
-                commits::reveal_round.eq(signed(commit.reveal_round, "reveal round")?),
-            ))
-            .on_conflict_do_nothing()
-            .execute(&mut c)
+        // Journalled before it is sent: where it landed is marked later. The insert waits for
+        // a racing one of the same key, as long as any lock wait here.
+        c.build_transaction()
+            .read_committed()
+            .run(async |c| {
+                bound_lock_waits(c).await?;
+                diesel::insert_into(commits::table)
+                    .values(values)
+                    .on_conflict_do_nothing()
+                    .execute(c)
+                    .await
+                    .map_err(busy)
+            })
             .await?;
         drop(c);
         self.commit(commit.key).await?.ok_or(EpochError::Corrupt("commit vanished"))
     }
 
     async fn commit_landed(&self, key: i64, block: u64) -> Result<Option<Commit>, EpochError> {
+        let (me, block) = (self.me(), signed(block, "block")?);
         let mut c = self.store.conn().await?;
-        diesel::update(commits::table)
-            .filter(commits::validator.eq(self.me()))
-            .filter(commits::epoch.eq(key))
-            .filter(commits::commit_block.is_null())
-            .set(commits::commit_block.eq(signed(block, "block")?))
-            .execute(&mut c)
-            .await?;
-        drop(c);
-        self.commit(key).await
+        // Read and marked in one step, the row locked between the two: the answer is the commit
+        // as this call left it, landed, or none when none was journalled before the call.
+        c.build_transaction()
+            .read_committed()
+            .run(async |c| {
+                bound_lock_waits(c).await?;
+                let found: Option<CommitRow> = commits::table
+                    .filter(commits::validator.eq(&me))
+                    .filter(commits::epoch.eq(key))
+                    .select((commits::row_hash, commits::reveal_round, commits::commit_block))
+                    .for_update()
+                    .first(c)
+                    .await
+                    .optional()
+                    .map_err(busy)?;
+                let Some((row_hash, reveal_round, landed)) = found else { return Ok(None) };
+                if landed.is_none() {
+                    diesel::update(commits::table)
+                        .filter(commits::validator.eq(&me))
+                        .filter(commits::epoch.eq(key))
+                        .set(commits::commit_block.eq(block))
+                        .execute(c)
+                        .await?;
+                }
+                commit_of(key, (row_hash, reveal_round, landed.or(Some(block)))).map(Some)
+            })
+            .await
     }
 
     async fn commit_at(&self, key: i64) -> Result<Option<Commit>, EpochError> {
@@ -550,7 +827,7 @@ impl EpochSource for PgSource {
 }
 
 /// The miner side of one journal record.
-fn work_of(bytes: &[u8]) -> Result<Work, EpochError> {
+pub(crate) fn work_of(bytes: &[u8]) -> Result<Work, EpochError> {
     // The journal keeps each settlement as its spool record (seq and body, checksummed).
     let spooled = SpoolRecord::from_bytes(bytes).map_err(|_| EpochError::Corrupt("record"))?;
     let Body::Settle(record) = spooled.body else {

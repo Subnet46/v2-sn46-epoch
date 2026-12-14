@@ -69,6 +69,20 @@ pub struct PayoutRow {
     pub idle_epochs: Option<u32>,
 }
 
+impl PayoutRow {
+    /// Whether the line's amounts add up as a settlement's do (`sn46_payout::carry`): the credit
+    /// pays the claim up to the claim, and what is left of the claim is carried forward or
+    /// written off, to the unit, and whole: the dust rule writes off the whole balance or none of
+    /// it (`sn46_payout::summary`), never a part. A credit above the claim is the miner's to
+    /// keep and carries nothing back.
+    pub fn accounts_for_its_claim(&self) -> bool {
+        let applied = Owed::new(self.credited.min(self.claim.units()));
+        let kept = self.carried.checked_add(self.dust_written_off);
+        let split = self.carried > Owed::ZERO && self.dust_written_off > Owed::ZERO;
+        !split && kept.is_some() && kept == self.claim.checked_sub(applied)
+    }
+}
+
 /// The payout lines of one epoch, each with the summary hash it settled, ascending by hotkey.
 pub type PayoutLines = Vec<([u8; 32], PayoutRow)>;
 
@@ -128,13 +142,20 @@ impl Earlier {
     }
 
     /// The balances its settlement carried forward. A summary with no lines carries nothing and
-    /// has no payout lines; one with lines must be settled first ([`EpochError::Unsettled`]).
+    /// has no payout lines; one with lines must be settled first ([`EpochError::Unsettled`]),
+    /// whole: lines that are not its settlement ([`settles`]: one short, another hotkey, another
+    /// hash, amounts that do not add up) are [`EpochError::Corrupt`], never carried in part.
     pub fn balances(&self) -> Result<Vec<Balance>, EpochError> {
         if self.parsed()?.miners.is_empty() {
             return Ok(Vec::new());
         }
         if self.payouts.is_empty() {
             return Err(EpochError::Unsettled);
+        }
+        if !settles(&self.summary, &self.payouts)? {
+            return Err(EpochError::Corrupt(
+                "the payout lines are not the settlement of the start",
+            ));
         }
         let carried =
             |row: &PayoutRow| Balance { hotkey: row.hotkey, uid: row.uid, carried: row.carried };
@@ -155,13 +176,6 @@ impl Earlier {
     }
 }
 
-/// Whether a stored summary has miner lines: one without settles itself, with no payout lines.
-pub fn has_lines(summary: &StoredSummary) -> Result<bool, EpochError> {
-    let parsed = EpochSummary::parse(&summary.bytes)
-        .map_err(|_| EpochError::Corrupt("a stored summary does not parse"))?;
-    Ok(!parsed.miners.is_empty())
-}
-
 /// Whether a close starts from the reference validator's checkpoint rather than from the
 /// validator's own latest summary: when there is one and it is the newer.
 pub fn starts_from_checkpoint(
@@ -176,14 +190,61 @@ pub fn starts_from_checkpoint(
 }
 
 /// Whether `summary` may be stored for a close that starts at `start`: it names exactly that
-/// predecessor. A source checks this before it stores, so no chain forks from a summary the
-/// ledger did not give.
+/// predecessor, in what is stored beside it and in the signed bytes themselves (all zero for the
+/// first), and its signed range begins where that one ended (at 0 for the first), so the chain
+/// neither skips a settlement nor takes one twice. A source checks this before it stores, so no
+/// chain forks from a summary the ledger did not give, and the stored chain is the signed one.
 pub fn follows(summary: &StoredSummary, start: Option<&Earlier>) -> Result<(), EpochError> {
-    if summary.previous == start.map(Earlier::predecessor) {
+    let signed = EpochSummary::parse(&summary.bytes)
+        .map_err(|_| EpochError::Corrupt("a stored summary does not parse"))?;
+    let named = start.map_or([0; 32], |earlier| earlier.summary.hash);
+    let from_seq = start.map_or(0, |earlier| earlier.to_seq);
+    if summary.previous == start.map(Earlier::predecessor)
+        && signed.previous == named
+        && signed.watermarks.from_seq() == from_seq
+    {
         Ok(())
     } else {
         Err(EpochError::NotTheStart)
     }
+}
+
+/// Whether `summary` may be stored over its epoch's recorded `watermark`: it names a work hash
+/// exactly when the epoch has a work set, so the stored bytes are the ones every rebuild
+/// gives (a close gathered before the set was recorded carries none, and the set recorded
+/// meanwhile no longer matches it: [`EpochError::NotTheStart`]). No watermark yet is
+/// [`EpochError::WorkPending`].
+pub fn names_its_work(
+    summary: &StoredSummary,
+    watermark: Option<Watermark>,
+) -> Result<(), EpochError> {
+    let watermark = watermark.ok_or(EpochError::WorkPending)?;
+    let signed = EpochSummary::parse(&summary.bytes)
+        .map_err(|_| EpochError::Corrupt("a stored summary does not parse"))?;
+    if signed.work.is_some() == watermark.work_recorded {
+        Ok(())
+    } else {
+        Err(EpochError::NotTheStart)
+    }
+}
+
+/// Whether `lines` are the whole settlement of `summary`: one line for each of its miner lines,
+/// for the same hotkey, UID and claim, each naming the summary's hash and each accounting for
+/// its claim to the unit ([`PayoutRow::accounts_for_its_claim`]). A summary without lines is
+/// settled by no lines. A part of a settlement is not one, and neither is one whose amounts do
+/// not add up: the balances a later close starts from are every line's.
+pub fn settles(
+    summary: &StoredSummary,
+    lines: &[([u8; 32], PayoutRow)],
+) -> Result<bool, EpochError> {
+    let signed = EpochSummary::parse(&summary.bytes)
+        .map_err(|_| EpochError::Corrupt("a stored summary does not parse"))?;
+    let mut owed: Vec<_> = signed.miners.iter().map(|m| (m.hotkey, m.uid, m.claim)).collect();
+    let mut paid: Vec<_> = lines.iter().map(|(_, row)| (row.hotkey, row.uid, row.claim)).collect();
+    owed.sort_unstable();
+    paid.sort_unstable();
+    let named = lines.iter().all(|(hash, _)| *hash == summary.hash);
+    Ok(owed == paid && named && lines.iter().all(|(_, row)| row.accounts_for_its_claim()))
 }
 
 /// `stored` when it is exactly `rows` (in any order) settling `summary_hash`: what a write of
@@ -197,7 +258,7 @@ pub fn same_payouts(
     expected.sort_unstable_by_key(|row| row.hotkey);
     let same_rows = stored.iter().map(|(_, row)| row).eq(expected.iter());
     if !same_rows || stored.iter().any(|(hash, _)| hash != summary_hash) {
-        return Err(EpochError::Corrupt("other payout lines are stored for this epoch"));
+        return Err(EpochError::OtherPayouts);
     }
     debug_assert_eq!(stored.len(), rows.len());
     Ok(stored)
@@ -223,18 +284,34 @@ pub trait EpochSource {
     /// ([`EpochError::TooManyCards`]).
     async fn rate_cards(&self, versions: &[RateVersion]) -> Result<Vec<RateCard>, EpochError>;
     /// Stores this validator's summary of an epoch once and answers with what is stored: the
-    /// first one, on a repeat. Refused unless it follows the epoch's [`Self::start`].
+    /// first one, on a repeat. Refused unless it follows the epoch's [`Self::start`] as that is
+    /// when the summary is stored (its predecessor, and its signed range beginning where that
+    /// one ended), and when the validator already holds a summary of a later epoch: that one
+    /// covers this epoch's work, so a chain only grows at its tip
+    /// ([`EpochError::NotTheStart`]). Refused, too, while the epoch's watermark waits for its
+    /// work set ([`EpochError::WorkPending`]: the boundary job is still building it; ask again):
+    /// the summaries signed without a work set are those a ledger was seeded with, no others.
     async fn store_summary(&self, summary: &StoredSummary) -> Result<StoredSummary, EpochError>;
     /// This validator's summary of epoch `key`.
     async fn summary_at(&self, key: i64) -> Result<Option<StoredSummary>, EpochError>;
     /// This validator's latest summary.
     async fn latest_summary(&self) -> Result<Option<StoredSummary>, EpochError>;
-    /// Adds a verdict on one of this validator's summaries (the auditor's key only).
-    async fn insert_verdict(&self, verdict: &Verdict, now_ms: u64) -> Result<(), EpochError>;
+    /// Adds a verdict on one of this validator's summaries (the auditor's key only), given at
+    /// `at_ms`: the auditor's clock when it decided, chosen once and the same on every retry
+    /// (through the endpoint it travels in the signed request, `Request::InsertVerdict`; the
+    /// time a try was signed at orders nothing). Answers with the latest verdict stored on that
+    /// summary. A verdict is appended only when it is
+    /// newer than the latest one stored for the same epoch and hash, `at_ms` strictly above
+    /// that one's: a retry, or a delayed delivery that arrives after a newer verdict, appends
+    /// nothing and is answered with the one that stands. Check and append are one step per
+    /// validator, so two deliveries cannot both pass.
+    async fn insert_verdict(&self, verdict: &Verdict, at_ms: u64) -> Result<Verdict, EpochError>;
     /// The latest verdict on this validator's summary `hash` of epoch `key`.
     async fn verdict(&self, key: i64, hash: &[u8; 32]) -> Result<Option<Verdict>, EpochError>;
-    /// Writes this validator's settlement of epoch `key` once and answers with the stored
-    /// lines; other lines already stored are an error.
+    /// Writes this validator's settlement of epoch `key` once, whole, and answers with the
+    /// stored lines; other lines already stored are an error ([`EpochError::OtherPayouts`]), and
+    /// so are lines that are not one per line of its summary `summary_hash` of that epoch
+    /// ([`EpochError::NotTheSettlement`]).
     async fn store_payouts(
         &self,
         key: i64,
@@ -275,7 +352,7 @@ mod tests {
         let stored: PayoutLines = vec![(hash, row(1, Some(0))), (hash, row(2, Some(3)))];
         let again = [row(2, Some(3)), row(1, Some(0))];
         assert_eq!(same_payouts(stored.clone(), &hash, &again), Ok(stored.clone()));
-        let refused = Err(EpochError::Corrupt("other payout lines are stored for this epoch"));
+        let refused = Err(EpochError::OtherPayouts);
         assert_eq!(same_payouts(stored.clone(), &[6; 32], &again), refused, "another summary");
         assert_eq!(same_payouts(stored.clone(), &hash, &again[..1]), refused, "fewer lines");
         let other_idle = [row(2, Some(4)), row(1, Some(0))];
@@ -284,28 +361,29 @@ mod tests {
     }
 
     #[test]
-    fn a_summary_follows_only_the_start_it_names() {
-        let earlier = Earlier {
-            validator: Hotkey::from_public_key([1; 32]),
-            summary: StoredSummary {
-                key: 5,
-                hash: [9; 32],
-                previous: None,
-                bytes: Vec::new(),
-                signature: Vec::new(),
-            },
-            to_seq: 50,
-            payouts: Vec::new(),
+    fn a_payout_line_accounts_for_its_claim_to_the_unit() {
+        let line = |credited: u64, carried: u64, dust: u64| PayoutRow {
+            credited: Units::new(credited),
+            carried: Owed::new(Units::new(carried)),
+            dust_written_off: Owed::new(Units::new(dust)),
+            ..row(1, None)
         };
-        let next = |previous| StoredSummary { key: 6, previous, ..earlier.summary.clone() };
-        let start = Some(&earlier);
-        assert_eq!(follows(&next(Some(earlier.predecessor())), start), Ok(()));
-        assert_eq!(follows(&next(None), None), Ok(()));
-        assert_eq!(follows(&next(None), start), Err(EpochError::NotTheStart));
-        // The same hash on another validator's chain is another predecessor.
-        let theirs =
-            Predecessor { validator: Hotkey::from_public_key([2; 32]), ..earlier.predecessor() };
-        assert_eq!(follows(&next(Some(theirs)), start), Err(EpochError::NotTheStart));
-        assert_eq!(follows(&next(Some(theirs)), None), Err(EpochError::NotTheStart));
+        // Of a claim of 100: paid in part and the rest carried, or written off, or paid whole.
+        assert!(line(60, 40, 0).accounts_for_its_claim());
+        assert!(line(60, 0, 40).accounts_for_its_claim());
+        assert!(line(100, 0, 0).accounts_for_its_claim());
+        assert!(line(0, 100, 0).accounts_for_its_claim());
+        // A credit above the claim pays it whole and carries nothing back.
+        assert!(line(250, 0, 0).accounts_for_its_claim());
+        assert!(!line(250, 150, 0).accounts_for_its_claim());
+        // Nothing credited and nothing carried: the claim is gone.
+        assert!(!line(0, 0, 0).accounts_for_its_claim());
+        assert!(!line(60, 39, 0).accounts_for_its_claim(), "a unit lost");
+        assert!(!line(60, 41, 0).accounts_for_its_claim(), "a unit made");
+        assert!(!line(60, 40, 40).accounts_for_its_claim(), "carried and written off both");
+        assert!(!line(60, u64::MAX, 41).accounts_for_its_claim(), "no wrapping to the claim");
+        // Codex pass 3: the 40 left is carried or written off whole, never split.
+        assert!(!line(60, 20, 20).accounts_for_its_claim(), "split between carry and write-off");
+        assert!(!line(0, 1, 99).accounts_for_its_claim(), "split between carry and write-off");
     }
 }

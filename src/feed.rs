@@ -12,10 +12,13 @@
 //! validators closing one range agree on it. The encoding is canonical: bytes that decode encode
 //! back to themselves.
 
+pub mod wire;
+
 use sn46_types::ids::{Hotkey, Model, Provider, RateVersion, Uid};
 use sn46_types::routing::SpeedStep;
 use sn46_types::units::{Owed, TokenCounts, Tokens, Units};
 
+use crate::EpochError;
 use crate::inputs::Work;
 
 /// Bytes of one row: hotkey, UID, model, rate version, the four token counts, owed, provider,
@@ -175,6 +178,57 @@ pub fn decode_work(bytes: &[u8]) -> Result<Vec<Work>, FeedError> {
 /// The work hash a summary carries: SHA-256 of the rows' one encoding.
 pub fn work_hash(rows: &[Work]) -> Result<[u8; 32], FeedError> {
     Ok(sn46_hop::crypto::sha256(&encode_work(rows)?))
+}
+
+/// One recorded work set, without its bytes: the settlements in `(from_seq, to_seq]`, built once
+/// by control when it records the epoch's watermark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkSet {
+    /// The epoch key the set was recorded for.
+    pub key: i64,
+    pub from_seq: u64,
+    pub to_seq: u64,
+    /// How many rows its bytes hold.
+    pub rows: u64,
+    /// SHA-256 of its bytes.
+    pub sha256: [u8; 32],
+    /// How many bytes it is.
+    pub len: u64,
+}
+
+/// The work of the work sets `sets` (ascending by epoch, each with its bytes), which must tile
+/// `(from_seq, to_seq]` and each match its hash, length and row count. Whoever reads work sets,
+/// from Postgres or through the endpoint, reads them through here.
+pub fn tile(
+    sets: &[(WorkSet, Vec<u8>)],
+    from_seq: u64,
+    to_seq: u64,
+) -> Result<Vec<Work>, EpochError> {
+    let mut work = Vec::new();
+    let mut covered = from_seq;
+    for (set, bytes) in sets {
+        if set.from_seq != covered || set.to_seq < set.from_seq {
+            return Err(EpochError::Corrupt("the work sets do not tile the range of the close"));
+        }
+        let whole = u64::try_from(bytes.len()).ok() == Some(set.len);
+        if !whole || sn46_hop::crypto::sha256(bytes) != set.sha256 {
+            return Err(EpochError::Corrupt("a work set does not match its hash"));
+        }
+        let rows =
+            decode_work(bytes).map_err(|_| EpochError::Corrupt("a work set does not read"))?;
+        if u64::try_from(rows.len()).ok() != Some(set.rows) {
+            return Err(EpochError::Corrupt("a work set does not hold the rows it states"));
+        }
+        if work.len().saturating_add(rows.len()) > WORK_ROWS_MAX {
+            return Err(EpochError::Range("more settlements in one close than it reads"));
+        }
+        work.extend(rows);
+        covered = set.to_seq;
+    }
+    if covered != to_seq {
+        return Err(EpochError::Corrupt("the work sets do not tile the range of the close"));
+    }
+    Ok(work)
 }
 
 #[cfg(test)]

@@ -19,8 +19,8 @@ use crate::inputs::Work;
 use crate::rates::{Reading, parse_rate_file};
 use crate::source::{
     CHECKPOINT_LOOKBACK, Commit, Earlier, EpochSource, PayoutLines, PayoutRow,
-    RATE_CARDS_CITED_MAX, StoredSummary, Verdict, Watermark, follows, has_lines, same_payouts,
-    starts_from_checkpoint,
+    RATE_CARDS_CITED_MAX, StoredSummary, Verdict, Watermark, follows, names_its_work, same_payouts,
+    settles, starts_from_checkpoint,
 };
 
 #[derive(Debug, Default)]
@@ -33,8 +33,8 @@ struct Books {
     reference: Option<Hotkey>,
     summaries: BTreeMap<(Hotkey, i64), StoredSummary>,
     payouts: BTreeMap<(Hotkey, i64), PayoutLines>,
-    /// In the order they were written.
-    verdicts: Vec<(Hotkey, Verdict)>,
+    /// In the order they were written, each with the time it was given at.
+    verdicts: Vec<(Hotkey, Verdict, u64)>,
     commits: BTreeMap<(Hotkey, i64), Commit>,
 }
 
@@ -129,8 +129,8 @@ fn before(
 fn checkpoint(books: &Books, key: i64) -> Result<Option<(Hotkey, StoredSummary)>, EpochError> {
     let Some(reference) = books.reference else { return Ok(None) };
     for summary in before(books, reference, key).take(CHECKPOINT_LOOKBACK) {
-        let paid = books.payouts.get(&(reference, summary.key)).is_some_and(|p| !p.is_empty());
-        if paid || !has_lines(summary)? {
+        let lines = books.payouts.get(&(reference, summary.key)).map_or(&[][..], Vec::as_slice);
+        if settles(summary, lines)? {
             return Ok(Some((reference, summary.clone())));
         }
     }
@@ -209,6 +209,13 @@ impl EpochSource for MemSource {
         if let Some(kept) = books.summaries.get(&place) {
             return Ok(kept.clone());
         }
+        // A chain grows at its tip: a later summary already covers this epoch's work.
+        if before(&books, self.validator, i64::MAX).next().is_some_and(|tip| tip.key > summary.key)
+        {
+            return Err(EpochError::NotTheStart);
+        }
+        // A watermark without its work set is one of before: its summary, seeded, has no hash.
+        names_its_work(summary, books.watermarks.get(&summary.key).copied())?;
         follows(summary, start_of(&books, self.validator, summary.key)?.as_ref())?;
         books.summaries.insert(place, summary.clone());
         Ok(summary.clone())
@@ -222,9 +229,18 @@ impl EpochSource for MemSource {
         Ok(before(&self.ledger.books(), self.validator, i64::MAX).next().cloned())
     }
 
-    async fn insert_verdict(&self, verdict: &Verdict, _now_ms: u64) -> Result<(), EpochError> {
-        self.ledger.books().verdicts.push((self.validator, verdict.clone()));
-        Ok(())
+    async fn insert_verdict(&self, verdict: &Verdict, at_ms: u64) -> Result<Verdict, EpochError> {
+        let mut books = self.ledger.books();
+        let on_it = |(whose, v, _): &&(Hotkey, Verdict, u64)| {
+            *whose == self.validator && v.key == verdict.key && v.hash == verdict.hash
+        };
+        if let Some((_, latest, at)) = books.verdicts.iter().rfind(on_it)
+            && at_ms <= *at
+        {
+            return Ok(latest.clone());
+        }
+        books.verdicts.push((self.validator, verdict.clone(), at_ms));
+        Ok(verdict.clone())
     }
 
     async fn verdict(&self, key: i64, hash: &[u8; 32]) -> Result<Option<Verdict>, EpochError> {
@@ -232,8 +248,8 @@ impl EpochSource for MemSource {
         let mut mine = books
             .verdicts
             .iter()
-            .filter(|(whose, v)| *whose == self.validator && v.key == key && v.hash == *hash);
-        Ok(mine.next_back().map(|(_, verdict)| verdict.clone()))
+            .filter(|(whose, v, _)| *whose == self.validator && v.key == key && v.hash == *hash);
+        Ok(mine.next_back().map(|(_, verdict, _)| verdict.clone()))
     }
 
     async fn store_payouts(
@@ -243,12 +259,21 @@ impl EpochSource for MemSource {
         rows: &[PayoutRow],
     ) -> Result<PayoutLines, EpochError> {
         let mut books = self.ledger.books();
-        let stored = books.payouts.entry((self.validator, key)).or_default();
-        if stored.is_empty() {
-            *stored = rows.iter().map(|row| (*summary_hash, *row)).collect();
-            stored.sort_unstable_by_key(|(_, row)| row.hotkey);
+        let place = (self.validator, key);
+        if let Some(stored) = books.payouts.get(&place).filter(|lines| !lines.is_empty()) {
+            return same_payouts(stored.clone(), summary_hash, rows);
         }
-        same_payouts(stored.clone(), summary_hash, rows)
+        let mut lines: PayoutLines = rows.iter().map(|row| (*summary_hash, *row)).collect();
+        lines.sort_unstable_by_key(|(_, row)| row.hotkey);
+        let whole = match books.summaries.get(&place) {
+            Some(summary) => summary.hash == *summary_hash && settles(summary, &lines)?,
+            None => false,
+        };
+        if !whole {
+            return Err(EpochError::NotTheSettlement);
+        }
+        books.payouts.insert(place, lines.clone());
+        Ok(lines)
     }
 
     async fn payout_rows(&self, key: i64) -> Result<PayoutLines, EpochError> {

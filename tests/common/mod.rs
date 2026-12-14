@@ -134,6 +134,9 @@ pub trait Ledger {
     async fn record_watermark(&self, key: i64) -> Result<Watermark, EpochError>;
     /// Records a watermark as the signer of before did: at the journal's end, with no work set.
     async fn record_legacy_watermark(&self, key: i64) -> Result<Watermark, EpochError>;
+    /// Holds `validator`'s summary as a seeded ledger does: one signed before work sets were
+    /// recorded, which no source stores any more.
+    async fn seed_summary(&self, validator: Hotkey, stored: &StoredSummary);
     /// Loads a rate file as control does: its bytes, under its version.
     async fn load_card(&self, version: u32, body: &str);
     /// Names the reference validator.
@@ -156,6 +159,11 @@ impl Ledger for MemLedger {
     }
     async fn record_legacy_watermark(&self, key: i64) -> Result<Watermark, EpochError> {
         MemLedger::record_legacy_watermark(self, key)
+    }
+    async fn seed_summary(&self, validator: Hotkey, stored: &StoredSummary) {
+        // The memory ledger has no watermark that waits for its work set: one without is seeded.
+        let source = MemLedger::source(self, validator);
+        assert_eq!(source.store_summary(stored).await.as_ref(), Ok(stored));
     }
     async fn set_reference(&self, validator: Hotkey) {
         MemLedger::set_reference(self, validator);
@@ -185,6 +193,27 @@ impl Ledger for TestDb {
             .await
             .unwrap();
         Ok(Watermark { to_seq, work_recorded: false })
+    }
+    async fn seed_summary(&self, validator: Hotkey, stored: &StoredSummary) {
+        let hex = |bytes: &[u8]| -> String {
+            let digits: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            format!("'\\x{digits}'")
+        };
+        let previous = match stored.previous {
+            Some(p) => format!("{}, {}, {}", hex(&p.hash), hex(p.validator.public_key()), p.key),
+            None => "NULL, NULL, NULL".into(),
+        };
+        self.sql(&format!(
+            "INSERT INTO validator.summaries (validator, epoch, hash, bytes, signer_sig, \
+             previous, previous_validator, previous_epoch) VALUES ({}, {}, {}, {}, {}, {previous})",
+            hex(validator.public_key()),
+            stored.key,
+            hex(&stored.hash),
+            hex(&stored.bytes),
+            hex(&stored.signature),
+        ))
+        .await
+        .unwrap();
     }
     async fn set_reference(&self, validator: Hotkey) {
         let hex: String = validator.public_key().iter().map(|b| format!("{b:02x}")).collect();
@@ -223,6 +252,8 @@ pub struct Settled {
     pub speed: Option<SpeedStep>,
     /// The miner's own side cut the stream: the outcome does not pay.
     pub cut: bool,
+    /// The miner who served it (under `MINER_UID`).
+    pub miner: Hotkey,
 }
 
 impl Settled {
@@ -238,6 +269,7 @@ impl Settled {
             expected_cached: 0,
             speed: None,
             cut: false,
+            miner: MINER,
         }
     }
 
@@ -257,7 +289,7 @@ impl Settled {
     /// The work row the journal record gives (`store::work_of`), for the memory ledger.
     pub fn work(&self) -> Work {
         Work {
-            hotkey: MINER,
+            hotkey: self.miner,
             uid: MINER_UID,
             model: self.model,
             rate: RateVersion::new(self.rate),
@@ -292,7 +324,7 @@ impl Settled {
             attempt: AttemptNo::from_wire(1).unwrap(),
             router: RouterInstance::new(1),
             payee: Payee::Uid(MINER_UID),
-            slot: Some(SlotId { hotkey: MINER, no: SlotNo::new(1).unwrap() }),
+            slot: Some(SlotId { hotkey: self.miner, no: SlotNo::new(1).unwrap() }),
             group: 0,
             provider: self.provider,
             model: self.model,
@@ -406,6 +438,20 @@ pub async fn close<S: EpochSource>(
     let recorded = source.watermark_at(facts.key).await.unwrap().unwrap().work_recorded;
     assert_eq!(summary.work, recorded.then(|| work_hash(&facts.work).unwrap()));
     assert_eq!(source.store_summary(&stored).await.unwrap(), stored);
+    (summary, stored)
+}
+
+/// Closes `claim` over a watermark of before work sets, as the signer of before did, and seeds
+/// the ledger with the summary: no work hash in it.
+pub async fn close_seeded<L: Ledger>(
+    ledger: &L,
+    fake: &FakeChain,
+    claim: EpochId,
+) -> (EpochSummary, StoredSummary) {
+    let facts = facts_of(&ledger.source(VALIDATOR), fake, claim, PRICE).await.unwrap();
+    let (summary, stored) = summary_of(&facts);
+    assert_eq!(summary.work, None);
+    ledger.seed_summary(VALIDATOR, &stored).await;
     (summary, stored)
 }
 
