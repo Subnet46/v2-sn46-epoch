@@ -34,6 +34,8 @@ pub enum EpochError {
     Range(&'static str),
     #[error("a stored record does not parse: {0}")]
     Corrupt(&'static str),
+    #[error("a close cites {cited} rate cards, more than one close may")]
+    TooManyCards { cited: usize },
     #[error("rate file: {0}")]
     Rate(#[from] rates::RateFileError),
     #[error("the metagraph is not a snapshot of a chain: {0}")]

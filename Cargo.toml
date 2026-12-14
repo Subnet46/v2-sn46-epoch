@@ -24,6 +24,8 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
 [dev-dependencies]
+# The summary hash the signer stores, for the database tests' closes.
+sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238" }
 # The database tests' runtime.
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 

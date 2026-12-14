@@ -3723,12 +3723,29 @@ dependencies = [
  "diesel-async",
  "serde",
  "sn46-chain",
+ "sn46-hop",
  "sn46-ledger",
  "sn46-payout",
  "sn46-types",
  "thiserror 2.0.21",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "sn46-hop"
+version = "0.0.0"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238#ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "memchr",
+ "serde",
+ "serde_json",
+ "simdutf8",
+ "sn46-log",
+ "sn46-types",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -10,7 +10,9 @@ it) and its auditor (which rebuilds the summary from the same reads and checks t
   verdicts, payouts). Each process connects with its own Postgres role.
 - `inputs`: settled work folded into the payout core's `MinerInput`s (pure).
 - `view`: the chain at the close block as the payout core needs it: metagraph, pool, consensus mode.
-- `rates`: rate files (the TOML control loads) read back into `RateCard`s.
+- `rates`: the one parser of rate files (the TOML control loads and the ledger keeps):
+  `parse_rate_file(body, Reading::Load | Reading::Stored)` gives the card and control's cost
+  figures beside it.
 - `deploy::Deployment`: the deployment file every validator process reads (ledger and chain URLs,
   netuid, burn uid, the signer and auditor public keys, key files); its fields are documented in
   `src/deploy.rs`.
@@ -19,10 +21,11 @@ it) and its auditor (which rebuilds the summary from the same reads and checks t
 ## Build and test
 
 ```sh
-cargo test
+SN46_LEDGER_TEST_URL=$(../sn46-router/scripts/test-pg.sh start) cargo test
 ```
 
-Unit tests only; the Postgres and chain paths are exercised by `sn46-validator`'s tests. Full house
+The database tests (`tests/`) each make and drop their own database on that throwaway local
+Postgres; without the variable they print SKIPPED and pass. Full house
 checks: `scripts/check-rust-quality.py --root <this clone>` from the v2 workspace.
 
 Used by `sn46-validator` (signer and auditor); builds on `v2-sn46-payout`, `v2-sn46-chain` and

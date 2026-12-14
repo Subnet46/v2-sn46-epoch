@@ -8,7 +8,7 @@ use diesel_async::pooled_connection::deadpool::{Object, Pool};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use sn46_ledger::schema::ledger::{rate_cards, settlements};
 use sn46_ledger::schema::validator::{audit_verdicts, epoch_payouts, epoch_watermarks, summaries};
-use sn46_types::ids::{Hotkey, Uid};
+use sn46_types::ids::{Hotkey, RateVersion, Uid};
 use sn46_types::record::{Body, SpoolRecord};
 use sn46_types::units::{Owed, RateCard, Units};
 
@@ -19,8 +19,9 @@ use crate::rates::{Reading, parse_rate_file};
 /// The most settlements one close reads: far above an epoch's work at RouterPlus scale (about
 /// 2,000 requests a minute for six hours is 720,000).
 pub const WORK_ROWS_MAX: i64 = 4_000_000;
-/// The most rate cards read.
-pub const RATE_CARDS_MAX: i64 = 4_096;
+/// The most rate cards one close may cite: the payout core's bound on the cards one summary is
+/// checked against, so a close that could not be audited is refused before it is built.
+pub const RATE_CARDS_CITED_MAX: usize = sn46_payout::RATES_MAX;
 
 /// A connection pool to the ledger's database.
 #[derive(Clone)]
@@ -156,15 +157,31 @@ impl Store {
         rows.iter().map(|bytes| work_of(bytes)).collect()
     }
 
-    /// Every rate card the ledger holds.
-    pub async fn rate_cards(&self) -> Result<Vec<RateCard>, EpochError> {
+    /// The rate cards with these versions, ascending by version: the ones a close cites, never
+    /// every card (the price check loads a version an epoch per cost-plus model, so the table
+    /// only grows). A version the ledger does not hold is left out; the caller knows what it
+    /// asked for. At most [`RATE_CARDS_CITED_MAX`] versions.
+    pub async fn rate_cards_cited(
+        &self,
+        versions: &[RateVersion],
+    ) -> Result<Vec<RateCard>, EpochError> {
+        if versions.len() > RATE_CARDS_CITED_MAX {
+            return Err(EpochError::TooManyCards { cited: versions.len() });
+        }
+        if versions.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The column is a positive `INTEGER`: a version past it is one the ledger cannot hold.
+        let wanted: Vec<i32> =
+            versions.iter().filter_map(|version| i32::try_from(version.get()).ok()).collect();
         let mut c = self.conn().await?;
         let bodies: Vec<Vec<u8>> = rate_cards::table
+            .filter(rate_cards::version.eq_any(wanted))
             .order(rate_cards::version.asc())
             .select(rate_cards::body)
-            .limit(RATE_CARDS_MAX)
             .load(&mut c)
             .await?;
+        debug_assert!(bodies.len() <= versions.len(), "one card per version");
         bodies.iter().map(|b| Ok(*parse_rate_file(b, Reading::Stored)?.card())).collect()
     }
 

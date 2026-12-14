@@ -6,7 +6,7 @@ use sn46_types::epoch::Watermarks;
 use sn46_types::ids::{EpochId, Hotkey, Netuid, Network, Uid};
 use sn46_types::units::RateCard;
 
-use crate::inputs::{Work, miner_inputs};
+use crate::inputs::{Work, cited_cards, cited_versions, miner_inputs};
 use crate::store::Store;
 use crate::view::{ChainView, PoolPrice, chain_view};
 use crate::{EpochError, key_of, pay_epoch_of};
@@ -105,6 +105,9 @@ pub async fn gather<C: ChainClient>(
     let miners = miner_inputs(&work, &balances)?;
     let view = chain_view(chain, config.netuid, claim.end(), price).await?;
     let pay = pay_epoch_of(claim, view.tempo).ok_or(EpochError::Range("pay epoch"))?;
+    // Only the cards this range's work cites: a rebuilt old close reads its own, a close of
+    // carried balances alone reads none.
+    let cards = store.rate_cards_cited(&cited_versions(&work)).await?;
     let facts = CloseFacts {
         key,
         claim,
@@ -114,7 +117,7 @@ pub async fn gather<C: ChainClient>(
         previous: earlier.as_ref().map_or([0; 32], |s| s.hash),
         previous_key: earlier.map(|s| s.key),
         burn_uid: config.burn_uid,
-        rates: store.rate_cards().await?,
+        rates: cited_cards(&work, cards)?,
         miners,
         work,
     };
