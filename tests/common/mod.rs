@@ -1,7 +1,8 @@
-//! A fresh, migrated ledger database per test on the throwaway Postgres of the router repo's
-//! `scripts/test-pg.sh`, a fake chain with a burn UID, our validator and one miner, and a close
-//! made the way the signer makes one. Without `SN46_LEDGER_TEST_URL` (an admin URL) every database
-//! test prints SKIPPED and passes.
+//! One harness for both ledgers a close can read ([`Ledger`]): the memory ledger, and a fresh,
+//! migrated database per test on the throwaway Postgres of the router repo's
+//! `scripts/test-pg.sh`. With them a fake chain with a burn UID, our validator and one miner, a
+//! close made the way the signer makes one and an audit made the way the auditor makes one.
+//! Without `SN46_LEDGER_TEST_URL` (an admin URL) every database test prints SKIPPED and passes.
 #![allow(
     dead_code,
     clippy::unwrap_used,
@@ -10,28 +11,32 @@
     clippy::indexing_slicing
 )]
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use sn46_chain::fake::{FakeChain, FakeSubnet};
 use sn46_chain::{ChainClient, Neuron, Runtime, SubnetParams};
 use sn46_epoch::close::{CloseFacts, Closing, EpochConfig, gather};
-use sn46_epoch::store::{Store, StoredSummary};
+use sn46_epoch::feed::work_hash;
+use sn46_epoch::inputs::{Work, owed_mismatch};
+use sn46_epoch::mem::{MemLedger, MemSource};
+use sn46_epoch::source::{EpochSource, PayoutRow, StoredSummary, Watermark};
+use sn46_epoch::store::{PgSource, Store};
 use sn46_epoch::view::PoolPrice;
-use sn46_epoch::{epoch_between, key_of};
+use sn46_epoch::{EpochError, epoch_between, key_of};
 use sn46_hop::signed::summary_hash;
-use sn46_payout::summary::build_summary;
+use sn46_payout::summary::{audit, build_summary};
 use sn46_types::epoch::{ConsensusMode, EpochSummary};
 use sn46_types::ids::{
     AttemptNo, Block, Coldkey, CustomerId, EpochId, Hotkey, KeyId, Model, Netuid, Network, Payee,
     Provider, RateVersion, RequestId, RouterInstance, SlotId, SlotNo, Uid, UnixMillis,
 };
 use sn46_types::money::Funding;
-use sn46_types::outcome::Served;
+use sn46_types::outcome::{FaultSide, Served};
 use sn46_types::record::{HedgeRole, LeasePart, Seq, SettlementFields, SettlementRecord};
 use sn46_types::request::Caller;
 use sn46_types::routing::SpeedStep;
-use sn46_types::units::{Amount, TokenCounts, Tokens, Units};
+use sn46_types::units::{Amount, Owed, TokenCounts, Tokens, Units};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 pub const NETUID: Netuid = Netuid::new(9);
@@ -62,6 +67,8 @@ pub struct TestDb {
     pub url: String,
     admin: String,
     name: String,
+    /// The router sequence of the next settlement.
+    next_seq: AtomicU64,
 }
 
 impl TestDb {
@@ -83,7 +90,7 @@ impl TestDb {
         sn46_ledger::db::migrate(&url).await.unwrap();
         let ledger = sn46_ledger::Ledger::connect(&url, 8).unwrap();
         let store = Store::connect(&url, 4).unwrap();
-        let db = Self { ledger, store, url, admin, name };
+        let db = Self { ledger, store, url, admin, name, next_seq: AtomicU64::new(1) };
         db.sql("INSERT INTO ledger.customers VALUES (1, 1, 'prepaid', 0)").await.unwrap();
         db.sql("INSERT INTO ledger.wallets (customer, pot, cash) VALUES (1, 1, 100000000000)")
             .await
@@ -96,29 +103,6 @@ impl TestDb {
         diesel::sql_query(statement).execute(&mut conn).await
     }
 
-    /// Loads a rate file as control does: its bytes, under its version.
-    pub async fn load_card(&self, version: u32, body: &str) {
-        let body = body.replace('\'', "''");
-        self.sql(&format!(
-            "INSERT INTO ledger.rate_cards VALUES ({version}, convert_to('{body}', 'UTF8'), 0)"
-        ))
-        .await
-        .unwrap();
-    }
-
-    /// Settles `work` as consecutive ledger records from `first_seq`.
-    pub async fn settle(&self, first_seq: u64, work: &[Settled]) {
-        let batch: Vec<(Seq, SettlementRecord)> = work
-            .iter()
-            .enumerate()
-            .map(|(i, settled)| {
-                let seq = first_seq + i as u64;
-                (Seq::new(seq), settled.record(u128::from(seq)))
-            })
-            .collect();
-        self.ledger.settle_batch(&batch, UnixMillis::new(NOW)).await.unwrap();
-    }
-
     pub async fn finish(self) {
         drop(self.store);
         drop(self.ledger);
@@ -129,6 +113,76 @@ impl TestDb {
     }
 }
 
+/// What both ledgers offer a test: what routers and control write, and a validator's view.
+#[allow(async_fn_in_trait)]
+pub trait Ledger {
+    type Source: EpochSource;
+    /// Appends `work` to the settlement journal.
+    async fn settle(&self, work: &[Settled]);
+    /// Records the watermark of epoch `key` at the journal's end, as the boundary job does.
+    async fn record_watermark(&self, key: i64) -> Result<Watermark, EpochError>;
+    /// Loads a rate file as control does: its bytes, under its version.
+    async fn load_card(&self, version: u32, body: &str);
+    fn source(&self, validator: Hotkey) -> Self::Source;
+}
+
+/// A ledger with the per-validator rules of ADR 0026: several chains and a reference validator.
+pub trait PerValidator: Ledger {
+    fn set_reference(&self, validator: Hotkey);
+}
+
+impl Ledger for MemLedger {
+    type Source = MemSource;
+    async fn settle(&self, work: &[Settled]) {
+        for settled in work {
+            MemLedger::settle(self, settled.work());
+        }
+    }
+    async fn record_watermark(&self, key: i64) -> Result<Watermark, EpochError> {
+        MemLedger::record_watermark(self, key)
+    }
+    async fn load_card(&self, version: u32, body: &str) {
+        assert!(MemLedger::load_card(self, version, body.as_bytes()), "version {version} twice");
+    }
+    fn source(&self, validator: Hotkey) -> MemSource {
+        MemLedger::source(self, validator)
+    }
+}
+
+impl PerValidator for MemLedger {
+    fn set_reference(&self, validator: Hotkey) {
+        MemLedger::set_reference(self, validator);
+    }
+}
+
+impl Ledger for TestDb {
+    type Source = PgSource;
+    async fn settle(&self, work: &[Settled]) {
+        let first = self.next_seq.fetch_add(work.len() as u64, Ordering::Relaxed);
+        let batch: Vec<(Seq, SettlementRecord)> = work
+            .iter()
+            .zip(first..)
+            .map(|(settled, seq)| (Seq::new(seq), settled.record(u128::from(seq))))
+            .collect();
+        self.ledger.settle_batch(&batch, UnixMillis::new(NOW)).await.unwrap();
+    }
+    async fn record_watermark(&self, key: i64) -> Result<Watermark, EpochError> {
+        let to_seq = self.ledger.epoch_watermark().await.unwrap();
+        self.store.record_watermark(key, to_seq, NOW).await
+    }
+    async fn load_card(&self, version: u32, body: &str) {
+        let body = body.replace('\'', "''");
+        self.sql(&format!(
+            "INSERT INTO ledger.rate_cards VALUES ({version}, convert_to('{body}', 'UTF8'), 0)"
+        ))
+        .await
+        .unwrap();
+    }
+    fn source(&self, validator: Hotkey) -> PgSource {
+        self.store.source(validator)
+    }
+}
+
 /// One answer the miner served: what the ledger journal keeps of it for the close.
 #[derive(Debug, Clone, Copy)]
 pub struct Settled {
@@ -136,36 +190,77 @@ pub struct Settled {
     pub rate: u32,
     pub provider: Provider,
     pub prompt: u64,
+    pub completion: u64,
     pub owed: u64,
     pub expected_cached: u64,
     pub speed: Option<SpeedStep>,
+    /// The miner's own side cut the stream: the outcome does not pay.
+    pub cut: bool,
 }
 
 impl Settled {
     /// `prompt` prompt tokens of `model` under rate version `rate`, owed `owed` units.
     pub const fn new(model: Model, rate: u32, prompt: u64, owed: u64) -> Self {
-        let provider = Provider::DeepInfra;
-        Self { model, rate, provider, prompt, owed, expected_cached: 0, speed: None }
+        Self {
+            model,
+            rate,
+            provider: Provider::DeepInfra,
+            prompt,
+            completion: 0,
+            owed,
+            expected_cached: 0,
+            speed: None,
+            cut: false,
+        }
+    }
+
+    fn tokens(&self) -> Tokens {
+        let (prompt, completion) = (self.prompt, self.completion);
+        Tokens::new(TokenCounts { prompt, cached: 0, completion, reasoning: 0 }).unwrap()
+    }
+
+    fn served(&self) -> Served {
+        if self.cut {
+            Served::Interrupted { side: FaultSide::Miner, delivered: self.tokens() }
+        } else {
+            Served::Completed { provider: self.tokens(), ours: None }
+        }
+    }
+
+    /// The work row the journal record gives (`store::work_of`), for the memory ledger.
+    pub fn work(&self) -> Work {
+        Work {
+            hotkey: MINER,
+            uid: MINER_UID,
+            model: self.model,
+            rate: RateVersion::new(self.rate),
+            tokens: self.tokens(),
+            owed: Owed::new(Units::new(self.owed)),
+            provider: self.provider,
+            speed: self.speed,
+            pays: self.served().pays_miner(),
+            expected_cached: self.expected_cached,
+        }
     }
 
     fn record(&self, request: u128) -> SettlementRecord {
         let charge = |u| Amount::new(Units::new(u));
-        let counts = TokenCounts { prompt: self.prompt, cached: 0, completion: 0, reasoning: 0 };
-        let tokens = Tokens::new(counts).unwrap();
+        // A stream the miner's side broke charges the customer nothing.
+        let charged = if self.cut { 0 } else { 1_500 };
         SettlementRecord::new(SettlementFields {
             expected_cached: self.expected_cached,
             request: RequestId::from_random(request),
             caller: Caller { customer: CustomerId::new(1), key: KeyId::new(1) },
             held: charge(2_000),
-            priced: charge(1_500),
-            charged: charge(1_500),
+            priced: charge(charged),
+            charged: charge(charged),
             shortfall: charge(0),
             owed: Amount::new(Units::new(self.owed)),
             parts: [
                 LeasePart { token: 0, amount: charge(0) },
                 LeasePart { token: 0, amount: charge(0) },
             ],
-            served: Served::Completed { provider: tokens, ours: None },
+            served: self.served(),
             funding: Funding::Cash,
             attempt: AttemptNo::from_wire(1).unwrap(),
             router: RouterInstance::new(1),
@@ -241,30 +336,87 @@ pub async fn next_epoch(fake: &FakeChain) -> EpochId {
     epoch_between(Network::Local, NETUID, previous, end).unwrap()
 }
 
-/// The watermark of `claim`, recorded once, and the facts of its close at `price`.
-pub async fn facts_of(
-    db: &TestDb,
+/// Runs the chain to its next boundary and records the watermark of the epoch that ended.
+pub async fn boundary<L: Ledger>(ledger: &L, fake: &FakeChain) -> EpochId {
+    let claim = next_epoch(fake).await;
+    ledger.record_watermark(key_of(&claim).unwrap()).await.unwrap();
+    claim
+}
+
+/// The facts of the close of `claim` at `price`, from its recorded watermark.
+pub async fn facts_of<S: EpochSource>(
+    source: &S,
     fake: &FakeChain,
     claim: EpochId,
     price: PoolPrice,
-) -> Result<CloseFacts, sn46_epoch::EpochError> {
-    let key = key_of(&claim).unwrap();
-    let watermark = db.ledger.epoch_watermark().await.unwrap();
-    let to_seq = db.store.record_watermark(key, watermark, NOW).await.unwrap();
-    gather(&db.store, &fake.client(VALIDATOR), &config(), Closing { claim, to_seq, price }).await
+) -> Result<CloseFacts, EpochError> {
+    let watermark = source.watermark_at(key_of(&claim).unwrap()).await?.expect("no watermark");
+    gather(source, &fake.client(VALIDATOR), &config(), Closing { claim, watermark, price }).await
 }
 
-/// Closes `claim` the way the signer does: watermark, facts, summary, store.
-pub async fn close(db: &TestDb, fake: &FakeChain, claim: EpochId) -> (EpochSummary, StoredSummary) {
-    let facts = facts_of(db, fake, claim, PRICE).await.unwrap();
+/// The summary of `facts` as the signer would store it.
+pub fn summary_of(facts: &CloseFacts) -> (EpochSummary, StoredSummary) {
     let built = build_summary(&facts.context(), facts.miners.clone()).unwrap();
     let stored = StoredSummary {
         key: facts.key,
         hash: summary_hash(&built.summary),
-        previous: facts.previous_key.map(|_| facts.previous),
+        previous: facts.predecessor(),
         bytes: built.summary.to_bytes(),
         signature: vec![0; 64],
     };
-    db.store.store_summary(&stored).await.unwrap();
     (built.summary, stored)
+}
+
+/// Closes `claim` the way the signer does: facts from its watermark, summary, store.
+pub async fn close<S: EpochSource>(
+    source: &S,
+    fake: &FakeChain,
+    claim: EpochId,
+) -> (EpochSummary, StoredSummary) {
+    let facts = facts_of(source, fake, claim, PRICE).await.unwrap();
+    let (summary, stored) = summary_of(&facts);
+    // A summary names the work set its close read, exactly when one is recorded.
+    let recorded = source.watermark_at(facts.key).await.unwrap().unwrap().work_recorded;
+    assert_eq!(summary.work, recorded.then(|| work_hash(&facts.work).unwrap()));
+    assert_eq!(source.store_summary(&stored).await.unwrap(), stored);
+    (summary, stored)
+}
+
+/// What the auditor does with a stored summary: the facts again from the ledger at the summary's
+/// own price, every settlement's owed recomputed from its card, the payout audit, and the rebuild
+/// compared byte for byte. `Err` with the check that failed.
+pub async fn audit_like_the_auditor<S: EpochSource>(
+    source: &S,
+    fake: &FakeChain,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let summary = EpochSummary::parse(bytes).unwrap();
+    let price = PoolPrice::UnitsPerAlpha(summary.pool.units_per_alpha());
+    let facts = facts_of(source, fake, summary.claim_epoch, price).await.unwrap();
+    if let Some(bad) = owed_mismatch(&facts.work, &facts.rates) {
+        return Err(format!("owed: settlement {} pays {:?}", bad.index, bad.recomputed));
+    }
+    audit(&summary, &facts.context()).map_err(|e| format!("recomputed: {e}"))?;
+    let rebuilt = build_summary(&facts.context(), facts.miners.clone()).unwrap();
+    if rebuilt.summary.to_bytes() != bytes {
+        return Err("ledger: the ledger inside the watermarks gives another summary".into());
+    }
+    Ok(())
+}
+
+/// The payout lines that settle `summary` with `carried` units left to each line.
+pub fn payouts_of(summary: &EpochSummary, carried: u64, idle: Option<u32>) -> Vec<PayoutRow> {
+    summary
+        .miners
+        .iter()
+        .map(|line| PayoutRow {
+            uid: line.uid,
+            hotkey: line.hotkey,
+            claim: line.claim,
+            credited: Units::new(line.claim.units().get() - carried),
+            carried: Owed::new(Units::new(carried)),
+            dust_written_off: Owed::ZERO,
+            idle_epochs: idle,
+        })
+        .collect()
 }

@@ -1,6 +1,14 @@
-//! The ledger as the signer and the auditor read it, and the validator tables they write
-//! (`validator.epoch_watermarks`, `summaries`, `audit_verdicts`, `epoch_payouts`). Each process
-//! connects with its own role: the signer `sn46_validator`, the auditor `sn46_audit`.
+//! The ledger over Postgres, as the signer and the auditor read and write it: [`PgSource`] is
+//! [`EpochSource`] on the `validator` schema (`epoch_watermarks`, `summaries`, `audit_verdicts`,
+//! `epoch_payouts`). Each process connects with its own role: the signer `sn46_validator`, the
+//! auditor `sn46_audit`.
+//!
+//! This is the schema of one validator: its tables are not keyed by a validator hotkey. Until the
+//! per-validator migration (ADR 0026) a [`PgSource`] therefore
+//! - holds one chain, the one of the hotkey it is made for: no reference checkpoint;
+//! - records no work sets, so no close has a work hash;
+//! - keeps no idle counts with the payout lines (they read back as none: zero);
+//! - has no commit journal ([`EpochError::NotInSchema`]).
 
 use diesel::prelude::*;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
@@ -14,12 +22,12 @@ use sn46_types::units::{Owed, RateCard, Units};
 
 use crate::EpochError;
 use crate::feed::WORK_ROWS_MAX;
-use crate::inputs::{Balance, Work};
+use crate::inputs::Work;
 use crate::rates::{Reading, parse_rate_file};
-
-/// The most rate cards one close may cite: the payout core's bound on the cards one summary is
-/// checked against, so a close that could not be audited is refused before it is built.
-pub const RATE_CARDS_CITED_MAX: usize = sn46_payout::RATES_MAX;
+use crate::source::{
+    Commit, Earlier, EpochSource, PayoutLines, PayoutRow, Predecessor, RATE_CARDS_CITED_MAX,
+    StoredSummary, Verdict, Watermark, follows, same_payouts,
+};
 
 /// A connection pool to the ledger's database.
 #[derive(Clone)]
@@ -39,26 +47,19 @@ type PayoutTuple = (i32, Vec<u8>, i64, i64, i64, i64, Vec<u8>);
 /// A `validator.summaries` row as read: epoch, hash, previous, bytes, signature.
 type SummaryRow = (i64, Vec<u8>, Option<Vec<u8>>, Vec<u8>, Vec<u8>);
 
-/// One summary as stored.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredSummary {
-    pub key: i64,
-    pub hash: [u8; 32],
-    pub previous: Option<[u8; 32]>,
-    pub bytes: Vec<u8>,
-    pub signature: Vec<u8>,
-}
-
-/// One line of `validator.epoch_payouts`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PayoutRow {
-    pub uid: Uid,
-    pub hotkey: Hotkey,
-    pub claim: Owed,
-    pub credited: Units,
-    pub carried: Owed,
-    pub dust_written_off: Owed,
-}
+const SUMMARY_COLUMNS: (
+    summaries::epoch,
+    summaries::hash,
+    summaries::previous,
+    summaries::bytes,
+    summaries::signer_sig,
+) = (
+    summaries::epoch,
+    summaries::hash,
+    summaries::previous,
+    summaries::bytes,
+    summaries::signer_sig,
+);
 
 fn hash32(bytes: &[u8]) -> Result<[u8; 32], EpochError> {
     bytes.try_into().map_err(|_| EpochError::Corrupt("a hash is not 32 bytes"))
@@ -88,13 +89,18 @@ impl Store {
         self.pool.get().await.map_err(|e| EpochError::Ledger(e.to_string()))
     }
 
-    /// Records the watermark of the epoch `key` once; a second call returns the first value.
+    /// The ledger as `validator` sees it.
+    pub fn source(&self, validator: Hotkey) -> PgSource {
+        PgSource { store: self.clone(), validator }
+    }
+
+    /// Records the watermark of the epoch `key` once; a second call answers with the first.
     pub async fn record_watermark(
         &self,
         key: i64,
         to_seq: u64,
         now_ms: u64,
-    ) -> Result<u64, EpochError> {
+    ) -> Result<Watermark, EpochError> {
         let mut c = self.conn().await?;
         diesel::insert_into(epoch_watermarks::table)
             .values((
@@ -105,13 +111,12 @@ impl Store {
             .on_conflict_do_nothing()
             .execute(&mut c)
             .await?;
-        let stored =
-            self.watermark_at(key).await?.ok_or(EpochError::Corrupt("watermark vanished"))?;
+        drop(c);
+        let stored = self.watermark(key).await?.ok_or(EpochError::Corrupt("watermark vanished"))?;
         Ok(stored)
     }
 
-    /// The watermark recorded for `key`.
-    pub async fn watermark_at(&self, key: i64) -> Result<Option<u64>, EpochError> {
+    async fn watermark(&self, key: i64) -> Result<Option<Watermark>, EpochError> {
         let mut c = self.conn().await?;
         let found: Option<i64> = epoch_watermarks::table
             .filter(epoch_watermarks::epoch.eq(key))
@@ -119,27 +124,78 @@ impl Store {
             .first(&mut c)
             .await
             .optional()?;
-        found.map(units).transpose()
+        // This schema records no work sets (module doc).
+        found.map(|seq| Ok(Watermark { to_seq: units(seq)?, work_recorded: false })).transpose()
+    }
+}
+
+/// One validator's view of the ledger in Postgres.
+#[derive(Debug, Clone)]
+pub struct PgSource {
+    store: Store,
+    validator: Hotkey,
+}
+
+impl PgSource {
+    /// A summary as read: its predecessor is the latest earlier summary with the stored hash, on
+    /// this validator's chain (the only one this schema holds).
+    async fn stored(&self, row: SummaryRow) -> Result<StoredSummary, EpochError> {
+        let (key, hash, previous, bytes, signature) = row;
+        let previous = match previous {
+            None => None,
+            Some(previous) => {
+                let mut c = self.store.conn().await?;
+                let found: Option<i64> = summaries::table
+                    .filter(summaries::hash.eq(&previous))
+                    .filter(summaries::epoch.lt(key))
+                    .order(summaries::epoch.desc())
+                    .select(summaries::epoch)
+                    .first(&mut c)
+                    .await
+                    .optional()?;
+                let key = found
+                    .ok_or(EpochError::Corrupt("a stored summary's predecessor is not stored"))?;
+                Some(Predecessor { validator: self.validator, key, hash: hash32(&previous)? })
+            }
+        };
+        Ok(StoredSummary { key, hash: hash32(&hash)?, previous, bytes, signature })
     }
 
-    /// The latest watermark recorded before `key`, as (key, to_seq).
-    pub async fn watermark_before(&self, key: i64) -> Result<Option<(i64, u64)>, EpochError> {
-        let mut c = self.conn().await?;
-        let found: Option<(i64, i64)> = epoch_watermarks::table
-            .filter(epoch_watermarks::epoch.lt(key))
-            .order(epoch_watermarks::epoch.desc())
-            .select((epoch_watermarks::epoch, epoch_watermarks::to_seq))
+    /// The latest summary before epoch `key`.
+    async fn summary_before(&self, key: i64) -> Result<Option<StoredSummary>, EpochError> {
+        let mut c = self.store.conn().await?;
+        let found: Option<SummaryRow> = summaries::table
+            .filter(summaries::epoch.lt(key))
+            .order(summaries::epoch.desc())
+            .select(SUMMARY_COLUMNS)
             .first(&mut c)
             .await
             .optional()?;
-        found.map(|(k, seq)| Ok((k, units(seq)?))).transpose()
+        drop(c);
+        match found {
+            Some(row) => self.stored(row).await.map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+impl EpochSource for PgSource {
+    async fn watermark_at(&self, key: i64) -> Result<Option<Watermark>, EpochError> {
+        self.store.watermark(key).await
     }
 
-    /// Every miner settlement in `(from_seq, to_seq]`, in journal order, those that owe nothing
-    /// included: the auditor recomputes each, so a record that should owe and says 0 is found.
-    pub async fn work(&self, from_seq: u64, to_seq: u64) -> Result<Vec<Work>, EpochError> {
+    async fn start(&self, key: i64) -> Result<Option<Earlier>, EpochError> {
+        let Some(summary) = self.summary_before(key).await? else { return Ok(None) };
+        let watermark = self.store.watermark(summary.key).await?;
+        let to_seq =
+            watermark.ok_or(EpochError::Corrupt("a stored summary without its watermark"))?.to_seq;
+        let payouts = self.payout_rows(summary.key).await?;
+        Ok(Some(Earlier { validator: self.validator, summary, to_seq, payouts }))
+    }
+
+    async fn work(&self, from_seq: u64, to_seq: u64) -> Result<Vec<Work>, EpochError> {
         debug_assert!(from_seq <= to_seq, "watermarks never run backwards");
-        let mut c = self.conn().await?;
+        let mut c = self.store.conn().await?;
         let rows: Vec<Vec<u8>> = settlements::table
             .filter(settlements::ledger_seq.gt(signed(from_seq, "watermark")?))
             .filter(settlements::ledger_seq.le(signed(to_seq, "watermark")?))
@@ -156,14 +212,9 @@ impl Store {
         rows.iter().map(|bytes| work_of(bytes)).collect()
     }
 
-    /// The rate cards with these versions, ascending by version: the ones a close cites, never
-    /// every card (the price check loads a version an epoch per cost-plus model, so the table
-    /// only grows). A version the ledger does not hold is left out; the caller knows what it
-    /// asked for. At most [`RATE_CARDS_CITED_MAX`] versions.
-    pub async fn rate_cards_cited(
-        &self,
-        versions: &[RateVersion],
-    ) -> Result<Vec<RateCard>, EpochError> {
+    /// `version = ANY(...)`: the cards a close cites, never every card (the price check loads a
+    /// version an epoch per cost-plus model, so the table only grows).
+    async fn rate_cards(&self, versions: &[RateVersion]) -> Result<Vec<RateCard>, EpochError> {
         if versions.len() > RATE_CARDS_CITED_MAX {
             return Err(EpochError::TooManyCards { cited: versions.len() });
         }
@@ -173,7 +224,7 @@ impl Store {
         // The column is a positive `INTEGER`: a version past it is one the ledger cannot hold.
         let wanted: Vec<i32> =
             versions.iter().filter_map(|version| i32::try_from(version.get()).ok()).collect();
-        let mut c = self.conn().await?;
+        let mut c = self.store.conn().await?;
         let bodies: Vec<Vec<u8>> = rate_cards::table
             .filter(rate_cards::version.eq_any(wanted))
             .order(rate_cards::version.asc())
@@ -184,92 +235,49 @@ impl Store {
         bodies.iter().map(|b| Ok(*parse_rate_file(b, Reading::Stored)?.card())).collect()
     }
 
-    /// The balances the settlement of epoch `key` carried forward (its payout lines).
-    pub async fn balances_after(&self, key: i64) -> Result<Vec<Balance>, EpochError> {
-        let mut c = self.conn().await?;
-        let rows: Vec<(i32, Vec<u8>, i64)> = epoch_payouts::table
-            .filter(epoch_payouts::epoch.eq(key))
-            .select((epoch_payouts::uid, epoch_payouts::hotkey, epoch_payouts::carried))
-            .load(&mut c)
-            .await?;
-        rows.into_iter()
-            .map(|(uid, hotkey, carried)| {
-                Ok(Balance {
-                    hotkey: Hotkey::from_public_key(hash32(&hotkey)?),
-                    uid: Uid::new(u16::try_from(uid).map_err(|_| EpochError::Corrupt("uid"))?),
-                    carried: Owed::new(Units::new(units(carried)?)),
-                })
-            })
-            .collect()
-    }
-
-    /// Whether the epoch `key` has been settled (its payout lines written).
-    pub async fn settled(&self, key: i64) -> Result<bool, EpochError> {
-        let mut c = self.conn().await?;
-        let n: i64 = epoch_payouts::table
-            .filter(epoch_payouts::epoch.eq(key))
-            .count()
-            .get_result(&mut c)
-            .await?;
-        Ok(n > 0)
-    }
-
-    pub async fn store_summary(&self, s: &StoredSummary) -> Result<(), EpochError> {
-        let mut c = self.conn().await?;
+    async fn store_summary(&self, summary: &StoredSummary) -> Result<StoredSummary, EpochError> {
+        if let Some(kept) = self.summary_at(summary.key).await? {
+            return Ok(kept);
+        }
+        follows(summary, self.start(summary.key).await?.as_ref())?;
+        let mut c = self.store.conn().await?;
         diesel::insert_into(summaries::table)
             .values((
-                summaries::epoch.eq(s.key),
-                summaries::hash.eq(s.hash.to_vec()),
-                summaries::previous.eq(s.previous.map(|p| p.to_vec())),
-                summaries::bytes.eq(&s.bytes),
-                summaries::signer_sig.eq(&s.signature),
+                summaries::epoch.eq(summary.key),
+                summaries::hash.eq(summary.hash.to_vec()),
+                summaries::previous.eq(summary.previous.map(|p| p.hash.to_vec())),
+                summaries::bytes.eq(&summary.bytes),
+                summaries::signer_sig.eq(&summary.signature),
             ))
             .on_conflict_do_nothing()
             .execute(&mut c)
             .await?;
-        Ok(())
+        drop(c);
+        self.summary_at(summary.key).await?.ok_or(EpochError::Corrupt("summary vanished"))
     }
 
-    /// The summary of epoch `key`.
-    pub async fn summary_at(&self, key: i64) -> Result<Option<StoredSummary>, EpochError> {
-        let mut c = self.conn().await?;
+    async fn summary_at(&self, key: i64) -> Result<Option<StoredSummary>, EpochError> {
+        let mut c = self.store.conn().await?;
         let found: Option<SummaryRow> = summaries::table
             .filter(summaries::epoch.eq(key))
-            .select((
-                summaries::epoch,
-                summaries::hash,
-                summaries::previous,
-                summaries::bytes,
-                summaries::signer_sig,
-            ))
+            .select(SUMMARY_COLUMNS)
             .first(&mut c)
             .await
             .optional()?;
-        found.map(stored).transpose()
+        drop(c);
+        match found {
+            Some(row) => self.stored(row).await.map(Some),
+            None => Ok(None),
+        }
     }
 
-    /// The latest summary before epoch `key`.
-    pub async fn summary_before(&self, key: i64) -> Result<Option<StoredSummary>, EpochError> {
-        let mut c = self.conn().await?;
-        let found: Option<SummaryRow> = summaries::table
-            .filter(summaries::epoch.lt(key))
-            .order(summaries::epoch.desc())
-            .select((
-                summaries::epoch,
-                summaries::hash,
-                summaries::previous,
-                summaries::bytes,
-                summaries::signer_sig,
-            ))
-            .first(&mut c)
-            .await
-            .optional()?;
-        found.map(stored).transpose()
+    async fn latest_summary(&self) -> Result<Option<StoredSummary>, EpochError> {
+        self.summary_before(i64::MAX).await
     }
 
-    /// The auditor's verdict: only the `sn46_audit` role may insert one.
-    pub async fn insert_verdict(&self, v: &Verdict, now_ms: u64) -> Result<(), EpochError> {
-        let mut c = self.conn().await?;
+    /// Only the `sn46_audit` role may insert one.
+    async fn insert_verdict(&self, v: &Verdict, now_ms: u64) -> Result<(), EpochError> {
+        let mut c = self.store.conn().await?;
         diesel::insert_into(audit_verdicts::table)
             .values((
                 audit_verdicts::epoch.eq(v.key),
@@ -284,9 +292,8 @@ impl Store {
         Ok(())
     }
 
-    /// The latest verdict on summary `hash` of epoch `key`.
-    pub async fn verdict(&self, key: i64, hash: &[u8; 32]) -> Result<Option<Verdict>, EpochError> {
-        let mut c = self.conn().await?;
+    async fn verdict(&self, key: i64, hash: &[u8; 32]) -> Result<Option<Verdict>, EpochError> {
+        let mut c = self.store.conn().await?;
         let found: Option<(bool, String, Vec<u8>)> = audit_verdicts::table
             .filter(audit_verdicts::epoch.eq(key))
             .filter(audit_verdicts::hash.eq(hash.to_vec()))
@@ -298,13 +305,12 @@ impl Store {
         Ok(found.map(|(ok, reason, signature)| Verdict { key, hash: *hash, ok, reason, signature }))
     }
 
-    /// Writes the settlement of epoch `key`, once.
-    pub async fn store_payouts(
+    async fn store_payouts(
         &self,
         key: i64,
         summary_hash: &[u8; 32],
         rows: &[PayoutRow],
-    ) -> Result<(), EpochError> {
+    ) -> Result<PayoutLines, EpochError> {
         let values = rows
             .iter()
             .map(|r| {
@@ -321,27 +327,22 @@ impl Store {
                 ))
             })
             .collect::<Result<Vec<_>, EpochError>>()?;
-        let mut c = self.conn().await?;
+        let mut c = self.store.conn().await?;
         diesel::insert_into(epoch_payouts::table)
             .values(values)
             .on_conflict_do_nothing()
             .execute(&mut c)
             .await?;
+        drop(c);
         // A rerun after a crash finds its own lines; anything else is a conflict, never success.
-        let stored = self.payout_rows(key).await?;
-        let mut expected = rows.to_vec();
-        expected.sort_unstable_by_key(|r| r.hotkey);
-        if stored.iter().map(|(_, r)| *r).collect::<Vec<_>>() != expected
-            || stored.iter().any(|(hash, _)| hash != summary_hash)
-        {
-            return Err(EpochError::Corrupt("other payout lines are stored for this epoch"));
-        }
-        Ok(())
+        // This schema keeps no idle counts (module doc): the lines are compared without them.
+        let kept: Vec<PayoutRow> =
+            rows.iter().map(|row| PayoutRow { idle_epochs: None, ..*row }).collect();
+        same_payouts(self.payout_rows(key).await?, summary_hash, &kept)
     }
 
-    /// The payout lines of epoch `key`, each with the summary hash it settled, by hotkey.
-    pub async fn payout_rows(&self, key: i64) -> Result<Vec<([u8; 32], PayoutRow)>, EpochError> {
-        let mut c = self.conn().await?;
+    async fn payout_rows(&self, key: i64) -> Result<PayoutLines, EpochError> {
+        let mut c = self.store.conn().await?;
         let rows: Vec<PayoutTuple> = epoch_payouts::table
             .filter(epoch_payouts::epoch.eq(key))
             .order(epoch_payouts::hotkey.asc())
@@ -368,43 +369,25 @@ impl Store {
                         credited: Units::new(units(credited)?),
                         carried: owed(carried)?,
                         dust_written_off: owed(dust)?,
+                        idle_epochs: None,
                     },
                 ))
             })
             .collect()
     }
-}
 
-/// An auditor's verdict on one summary.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Verdict {
-    pub key: i64,
-    pub hash: [u8; 32],
-    pub ok: bool,
-    pub reason: String,
-    pub signature: Vec<u8>,
-}
-
-impl Verdict {
-    /// The bytes the auditor signs: a domain tag, the epoch key, the hash and the outcome.
-    pub fn signed_bytes(key: i64, hash: &[u8; 32], ok: bool) -> Vec<u8> {
-        let mut out = b"sn46/audit-verdict/v1".to_vec();
-        out.extend_from_slice(&key.to_be_bytes());
-        out.extend_from_slice(hash);
-        out.push(u8::from(ok));
-        out
+    async fn record_commit(&self, _: &Commit) -> Result<Commit, EpochError> {
+        Err(EpochError::NotInSchema("the mode A commit journal"))
     }
-}
 
-fn stored(row: SummaryRow) -> Result<StoredSummary, EpochError> {
-    let (key, hash, previous, bytes, signature) = row;
-    Ok(StoredSummary {
-        key,
-        hash: hash32(&hash)?,
-        previous: previous.map(|p| hash32(&p)).transpose()?,
-        bytes,
-        signature,
-    })
+    async fn commit_landed(&self, _: i64, _: u64) -> Result<Option<Commit>, EpochError> {
+        Err(EpochError::NotInSchema("the mode A commit journal"))
+    }
+
+    /// Nothing is ever journalled in this schema.
+    async fn commit_at(&self, _: i64) -> Result<Option<Commit>, EpochError> {
+        Ok(None)
+    }
 }
 
 /// The miner side of one journal record.

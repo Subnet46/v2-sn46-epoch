@@ -1,9 +1,10 @@
 //! What an epoch close reads, shared by the signer (which builds a summary from it) and the
 //! auditor (which rebuilds the summary from the same reads and checks the signer's against it).
 //!
-//! - [`store`]: the ledger's settled work between two watermarks, the balances the previous
-//!   settlement carried, the rate cards, and the validator tables (watermarks, summaries, verdicts,
-//!   payouts).
+//! - [`source`]: the ledger as one validator sees it ([`source::EpochSource`]): where a close
+//!   starts, the work between two watermarks, the rate cards it cites, and the validator's own
+//!   summaries, verdicts, payout lines and mode A commits. [`store`] is it over Postgres, [`mem`]
+//!   in memory.
 //! - [`feed`]: the work set in its one encoding, and the work hash a summary carries.
 //! - [`inputs`]: settled work folded into the payout core's `MinerInput`s, pure.
 //! - [`view`]: the chain at the close block as the payout core needs it: metagraph, pool, mode.
@@ -19,7 +20,9 @@ pub mod close;
 pub mod deploy;
 pub mod feed;
 pub mod inputs;
+pub mod mem;
 pub mod rates;
+pub mod source;
 pub mod store;
 pub mod view;
 
@@ -44,6 +47,12 @@ pub enum EpochError {
     Metagraph(#[from] sn46_payout::summary::MetagraphError),
     #[error("the previous epoch is not settled yet")]
     Unsettled,
+    #[error("the summary does not follow the start the ledger gives its epoch")]
+    NotTheStart,
+    #[error("a watermark out of order: epochs are recorded as they end, each once")]
+    WatermarkOrder,
+    #[error("the ledger's schema does not hold {0} yet")]
+    NotInSchema(&'static str),
     #[error("deployment file: {0}")]
     Deployment(String),
 }

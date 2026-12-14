@@ -5,9 +5,12 @@ it) and its auditor (which rebuilds the summary from the same reads and checks t
 
 - `close::gather`: everything one close needs (`CloseFacts`, `EpochConfig`), gathered the same way
   by signer and auditor; `CloseFacts::context` hands it to `sn46-payout`.
-- `store::Store`: the ledger's settled work between two watermarks, the balances the previous
-  settlement carried, the rate cards, and the validator tables (watermarks, summaries, audit
-  verdicts, payouts). Each process connects with its own Postgres role.
+- `source::EpochSource`: the ledger as one validator sees it: where a close starts (its own last
+  summary or the reference validator's checkpoint), the work between two watermarks, the rate cards
+  that work cites, and the validator's own summaries, audit verdicts, payout lines and mode A
+  commits; writes are insert-once and answer with what is stored. `store::Store` is it over
+  Postgres (each process with its own role), `mem::MemLedger` in memory for tests;
+  `tests/sources.rs` holds both to one contract.
 - `inputs`: settled work folded into the payout core's `MinerInput`s (pure).
 - `view`: the chain at the close block as the payout core needs it: metagraph, pool, consensus mode.
 - `rates`: the one parser of rate files (the TOML control loads and the ledger keeps):
