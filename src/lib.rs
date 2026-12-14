@@ -39,6 +39,8 @@ pub enum EpochError {
     Metagraph(#[from] sn46_payout::summary::MetagraphError),
     #[error("the previous epoch is not settled yet")]
     Unsettled,
+    #[error("deployment file: {0}")]
+    Deployment(String),
 }
 
 impl From<diesel::result::Error> for EpochError {

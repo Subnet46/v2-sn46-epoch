@@ -80,7 +80,7 @@ impl Deployment {
         if text.len() > DEPLOY_FILE_BYTES_MAX {
             return Err(EpochError::Range("deployment file size"));
         }
-        toml::from_str(text).map_err(|e| EpochError::Rate(format!("deployment file: {e}")))
+        toml::from_str(text).map_err(|e| EpochError::Deployment(e.to_string()))
     }
 
     pub fn epoch_config(&self) -> Result<EpochConfig, EpochError> {
