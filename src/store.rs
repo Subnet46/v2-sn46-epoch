@@ -13,12 +13,10 @@ use sn46_types::record::{Body, SpoolRecord};
 use sn46_types::units::{Owed, RateCard, Units};
 
 use crate::EpochError;
+use crate::feed::WORK_ROWS_MAX;
 use crate::inputs::{Balance, Work};
 use crate::rates::{Reading, parse_rate_file};
 
-/// The most settlements one close reads: far above an epoch's work at RouterPlus scale (about
-/// 2,000 requests a minute for six hours is 720,000).
-pub const WORK_ROWS_MAX: i64 = 4_000_000;
 /// The most rate cards one close may cite: the payout core's bound on the cards one summary is
 /// checked against, so a close that could not be audited is refused before it is built.
 pub const RATE_CARDS_CITED_MAX: usize = sn46_payout::RATES_MAX;
@@ -148,10 +146,11 @@ impl Store {
             .filter(settlements::payee_hotkey.is_not_null())
             .order(settlements::ledger_seq.asc())
             .select(settlements::record)
-            .limit(WORK_ROWS_MAX)
+            // One more than a work set holds, so a larger epoch is seen and refused.
+            .limit(i64::try_from(WORK_ROWS_MAX).unwrap_or(i64::MAX).saturating_add(1))
             .load(&mut c)
             .await?;
-        if i64::try_from(rows.len()).unwrap_or(i64::MAX) >= WORK_ROWS_MAX {
+        if rows.len() > WORK_ROWS_MAX {
             return Err(EpochError::Range("more settlements in one epoch than a close reads"));
         }
         rows.iter().map(|bytes| work_of(bytes)).collect()

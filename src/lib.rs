@@ -4,6 +4,7 @@
 //! - [`store`]: the ledger's settled work between two watermarks, the balances the previous
 //!   settlement carried, the rate cards, and the validator tables (watermarks, summaries, verdicts,
 //!   payouts).
+//! - [`feed`]: the work set in its one encoding, and the work hash a summary carries.
 //! - [`inputs`]: settled work folded into the payout core's `MinerInput`s, pure.
 //! - [`view`]: the chain at the close block as the payout core needs it: metagraph, pool, mode.
 //! - [`rates`]: the one parser of rate files (the TOML control loads and the ledger keeps): the
@@ -16,6 +17,7 @@
 
 pub mod close;
 pub mod deploy;
+pub mod feed;
 pub mod inputs;
 pub mod rates;
 pub mod store;

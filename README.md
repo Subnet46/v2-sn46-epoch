@@ -13,6 +13,8 @@ it) and its auditor (which rebuilds the summary from the same reads and checks t
 - `rates`: the one parser of rate files (the TOML control loads and the ledger keeps):
   `parse_rate_file(body, Reading::Load | Reading::Stored)` gives the card and control's cost
   figures beside it.
+- `feed`: the work set of an epoch in its one bounded encoding (`encode_work`, `decode_work`) and
+  its SHA-256, the work hash a summary carries.
 - `deploy::Deployment`: the deployment file every validator process reads (ledger and chain URLs,
   netuid, burn uid, the signer and auditor public keys, key files); its fields are documented in
   `src/deploy.rs`.

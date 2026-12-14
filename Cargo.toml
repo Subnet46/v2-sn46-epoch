@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238" }
 sn46-payout = { git = "ssh://git@github.com/Subnet46/v2-sn46-payout.git", rev = "8181eb04a36153c302c4a20fd8b47a7da58cde58" }
+# SHA-256 of the work set (aws-lc-rs, the one crypto provider: ADR 0020).
+sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238" }
 sn46-chain = { git = "ssh://git@github.com/Subnet46/v2-sn46-chain.git", rev = "bc002a756d46f11fef88d85754bb01576a360c99" }
 # The ledger's schema (`ledger` and `validator` tables) and its epoch watermark.
 sn46-ledger = { git = "ssh://git@github.com/Subnet46/v2-sn46-ledger.git", rev = "c6dadc8c8a374900d1cd29bb163f4eb57605398f" }
@@ -24,8 +26,6 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
 [dev-dependencies]
-# The summary hash the signer stores, for the database tests' closes.
-sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238" }
 # The database tests' runtime.
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
