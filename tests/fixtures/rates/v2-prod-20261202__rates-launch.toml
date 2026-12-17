@@ -1,0 +1,23 @@
+# FINAL for launch (Niki 2 Dec): customer at the market standard so RedPill stays whitelisted; cached 10% below.
+# Launch rate card proposal (units per token; 1 unit = $1e-10/token, so 10000 units = $1/M tokens).
+# Prices read 2 Dec 2026. Market standard = median list price of DeepSeek (peak), DeepInfra (list),
+# Fireworks, Together, Novita, SiliconFlow = $0.30 / $0.006 / $1.20 per M.
+# Customer: 10% below on prompt and completion. Cached is set ABOVE the $0.006 median
+# ($0.0065) because Engy and RedPill charge $0.006 cached, and payout must be >= cost and < price.
+# Payout covers every provider below EXCEPT redpill ($0.30/$1.20 > customer price): see SUMMARY.
+version = 1
+model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+price = { prompt = 3000, cached = 54, completion = 12000 }   # $0.30 / $0.0054 / $1.20 per M (Niki 2 Dec: standard; cached 10% below)
+payout = { prompt = 3000, cached = 54, completion = 12000 }   # = price; covers every provider incl. RedPill on prompt/completion (cached: Engy/RedPill $0.006 lose $0.0006/M, accepted)
+
+[provider_costs]
+# DeepInfra standard tier, 30% promo price; list (post-promo) is 2000/60/6000, still <= payout.
+deepinfra = { prompt = 1400, cached = 40, completion = 4200 }
+# Cheaper Inference sells at $0.066/M in, cache = 0.02x input ($0.00132 -> 13.2, rounded up), $0.264 out.
+cheaperinference = { prompt = 660, cached = 14, completion = 2640 }
+surplus = { prompt = 1500, cached = 51, completion = 7000 }
+openscale = { prompt = 600, cached = 30, completion = 2400 }
+engy = { prompt = 600, cached = 60, completion = 2400 }
+# RedPill costs MORE than the customer price and the payout: a miner on RedPill loses
+# $0.08/M in and $0.32/M out. Leave it out of the launch whitelist for this model (recommended).
+redpill = { prompt = 3000, cached = 60, completion = 12000 }

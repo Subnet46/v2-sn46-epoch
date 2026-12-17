@@ -1,0 +1,41 @@
+# Cost rows from the providers' catalogues (price check).
+bonus_max = 20
+bonus_min = 10
+model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+version = 7
+
+[price]
+cached = 54
+completion = 12000
+prompt = 3000
+
+[provider_costs.cheaperinference]
+cached = 15
+completion = 2880
+prompt = 720
+
+[provider_costs.deepinfra]
+cached = 40
+completion = 4200
+prompt = 1400
+
+[provider_costs.engy]
+cached = 60
+completion = 2400
+prompt = 600
+
+[provider_costs.openscale]
+cached = 30
+completion = 2400
+prompt = 600
+
+[provider_costs.redpill]
+cached = 60
+completion = 12000
+prompt = 3000
+
+[provider_costs.surplus]
+cached = 51
+completion = 7350
+prompt = 1749
+

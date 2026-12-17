@@ -1418,7 +1418,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3019,7 +3019,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3699,7 +3699,7 @@ dependencies = [
 [[package]]
 name = "sn46-chain"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-chain.git?rev=ed16a906fee5308047593f1c83108680232f8d60#ed16a906fee5308047593f1c83108680232f8d60"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-chain.git?rev=bc002a756d46f11fef88d85754bb01576a360c99#bc002a756d46f11fef88d85754bb01576a360c99"
 dependencies = [
  "ark-serialize 0.4.2",
  "futures-util",
@@ -3723,6 +3723,7 @@ dependencies = [
  "diesel-async",
  "serde",
  "sn46-chain",
+ "sn46-hop",
  "sn46-ledger",
  "sn46-payout",
  "sn46-types",
@@ -3732,9 +3733,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "sn46-hop"
+version = "0.0.0"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238#ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "memchr",
+ "serde",
+ "serde_json",
+ "simdutf8",
+ "sn46-log",
+ "sn46-types",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sn46-ledger"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-ledger.git?rev=ca1a52f74fdd90ac5b5cf6a2f1e245d88a440452#ca1a52f74fdd90ac5b5cf6a2f1e245d88a440452"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-ledger.git?rev=aa978b9d035841879c86d23f72dba23b0b2d04ce#aa978b9d035841879c86d23f72dba23b0b2d04ce"
 dependencies = [
  "aws-lc-rs",
  "diesel",
@@ -3756,7 +3773,7 @@ dependencies = [
 [[package]]
 name = "sn46-log"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=642184435e48635d69414a83c11fd4ff9a186f50#642184435e48635d69414a83c11fd4ff9a186f50"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238#ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238"
 dependencies = [
  "serde",
  "sn46-types",
@@ -3765,7 +3782,7 @@ dependencies = [
 [[package]]
 name = "sn46-payout"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-payout.git?rev=e1f3e0115690c6bfb499dab8bb8feda8c2197acc#e1f3e0115690c6bfb499dab8bb8feda8c2197acc"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-payout.git?rev=8181eb04a36153c302c4a20fd8b47a7da58cde58#8181eb04a36153c302c4a20fd8b47a7da58cde58"
 dependencies = [
  "sn46-types",
  "thiserror 2.0.21",
@@ -3774,7 +3791,7 @@ dependencies = [
 [[package]]
 name = "sn46-types"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=642184435e48635d69414a83c11fd4ff9a186f50#642184435e48635d69414a83c11fd4ff9a186f50"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238#ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238"
 dependencies = [
  "blake2",
  "bs58",
@@ -3790,7 +3807,7 @@ dependencies = [
 [[package]]
 name = "sn46-wallet"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-wallet.git?rev=4d22eccb99b89eef2d1b9c187e65ff026e8db02d#4d22eccb99b89eef2d1b9c187e65ff026e8db02d"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-wallet.git?rev=7df485acb5f97fbc47fab0634cfe5f933267bc6b#7df485acb5f97fbc47fab0634cfe5f933267bc6b"
 dependencies = [
  "sn46-types",
  "thiserror 2.0.21",
@@ -4797,7 +4814,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

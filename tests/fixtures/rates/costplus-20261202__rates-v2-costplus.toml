@@ -1,0 +1,17 @@
+# Cost-plus rate card (ADR 0003 addendum, Niki 2 Dec): a miner is owed its provider's cost per token
+# plus a bonus of 10% (slowest speed step, or no factor yet) to 20% (fastest), linear by step.
+# Units per token; 1 unit = $1e-10/token, so 10000 units = $1/M tokens. Costs from the launch card
+# (campaigns/v2-prod-20261202/rates-launch.toml); the customer price is unchanged.
+version = 2
+model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+price = { prompt = 3000, cached = 54, completion = 12000 }   # $0.30 / $0.0054 / $1.20 per M
+bonus_min = 10   # percent; the only band this code pays (BONUS_MIN_BP)
+bonus_max = 20   # percent (BONUS_MAX_BP)
+
+[provider_costs]
+deepinfra = { prompt = 1400, cached = 40, completion = 4200 }
+cheaperinference = { prompt = 660, cached = 14, completion = 2640 }
+surplus = { prompt = 1500, cached = 51, completion = 7000 }
+openscale = { prompt = 600, cached = 30, completion = 2400 }
+engy = { prompt = 600, cached = 60, completion = 2400 }
+redpill = { prompt = 3000, cached = 60, completion = 12000 }

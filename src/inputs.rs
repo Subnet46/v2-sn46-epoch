@@ -1,7 +1,7 @@
 //! Settled work folded into what the payout core builds a summary from. Pure: the signer and the
 //! auditor fold the same rows the same way, so their summaries can be compared byte for byte.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sn46_payout::summary::MinerInput;
 use sn46_types::epoch::ModelLine;
@@ -58,6 +58,42 @@ pub fn owed_mismatch(work: &[Work], rates: &[RateCard]) -> Option<OwedMismatch> 
     })
 }
 
+/// The rate versions `work` cites, ascending, each once: those that owe nothing included, since
+/// the auditor recomputes them too.
+pub fn cited_versions(work: &[Work]) -> Vec<RateVersion> {
+    let cited: BTreeSet<RateVersion> = work.iter().map(|w| w.rate).collect();
+    debug_assert!(cited.len() <= work.len());
+    cited.into_iter().collect()
+}
+
+/// `cards`, as a source answered for [`cited_versions`], checked against `work`: every
+/// settlement's version has a card and it is its model's (versions are unique across models, ADR
+/// 0028: work of one model under another's version is never priced as the other), and no card is
+/// there twice or uncited. Ascending by version.
+pub fn cited_cards(work: &[Work], cards: Vec<RateCard>) -> Result<Vec<RateCard>, EpochError> {
+    let by_version: BTreeMap<RateVersion, RateCard> =
+        cards.iter().map(|card| (card.version(), *card)).collect();
+    if by_version.len() != cards.len() {
+        return Err(EpochError::Corrupt("a rate card was read twice"));
+    }
+    let mut cited = BTreeSet::new();
+    for w in work {
+        let card = by_version
+            .get(&w.rate)
+            .ok_or(EpochError::Corrupt("a cited rate card is not in the ledger"))?;
+        if card.model() != w.model {
+            return Err(EpochError::Corrupt("a cited rate card is another model's"));
+        }
+        cited.insert(w.rate);
+    }
+    if cited.len() != by_version.len() {
+        return Err(EpochError::Corrupt("a rate card nothing cites was read"));
+    }
+    let cards: Vec<RateCard> = by_version.into_values().collect();
+    debug_assert!(cards.is_sorted_by(|a, b| a.version() < b.version()));
+    Ok(cards)
+}
+
 /// What the previous settlement left a miner with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Balance {
@@ -98,8 +134,7 @@ pub fn miner_inputs(work: &[Work], balances: &[Balance]) -> Result<Vec<MinerInpu
         sum.owed = sum.owed.checked_add(w.owed.units().get()).ok_or(EpochError::Range("owed"))?;
     }
     let carried: BTreeMap<Hotkey, Balance> = balances.iter().map(|b| (b.hotkey, *b)).collect();
-    let hotkeys: std::collections::BTreeSet<Hotkey> =
-        lines.keys().chain(carried.keys()).copied().collect();
+    let hotkeys: BTreeSet<Hotkey> = lines.keys().chain(carried.keys()).copied().collect();
     let mut inputs = Vec::with_capacity(hotkeys.len());
     for hotkey in hotkeys {
         let balance = carried.get(&hotkey);
@@ -285,5 +320,38 @@ mod tests {
         let crossed = [Work { rate: RateVersion::new(2), ..work[1] }]; // work is Qwen-first
         assert_eq!(crossed[0].model, Model::KimiK31Pro);
         assert_eq!(owed_mismatch(&crossed, &cards).map(|m| m.recomputed), Some(None));
+    }
+
+    #[test]
+    fn the_cards_of_a_close_are_exactly_the_ones_its_work_cites() {
+        use sn46_types::units::{PerToken, Rate};
+        let card = |version, model| {
+            let rate = PerToken { prompt: 3_000, cached: 54, completion: 12_000 };
+            let version = RateVersion::new(version);
+            RateCard::new(version, model, Rate::new(rate).unwrap(), Rate::new(rate).unwrap())
+                .unwrap()
+        };
+        let cites = |rate, model| Work { rate: RateVersion::new(rate), model, ..work(3, 0) };
+        let (deepseek, glm) = (Model::DeepSeekV41Flash, Model::Glm53Flash);
+        let set = [cites(9, glm), cites(2, deepseek), cites(9, glm)];
+        assert_eq!(cited_versions(&set), [RateVersion::new(2), RateVersion::new(9)]);
+        let cards = vec![card(9, glm), card(2, deepseek)];
+        let ordered = cited_cards(&set, cards.clone()).unwrap();
+        assert_eq!(ordered, [card(2, deepseek), card(9, glm)], "ascending by version");
+        let refused = |work: &[Work], cards: &[RateCard]| {
+            let Err(EpochError::Corrupt(why)) = cited_cards(work, cards.to_vec()) else {
+                panic!("not refused")
+            };
+            why
+        };
+        assert_eq!(refused(&set, &cards[..1]), "a cited rate card is not in the ledger");
+        let crossed = [cites(9, deepseek)];
+        assert_eq!(refused(&crossed, &cards[..1]), "a cited rate card is another model's");
+        assert_eq!(refused(&set[1..2], &cards), "a rate card nothing cites was read");
+        let twice = [card(2, deepseek), card(2, deepseek)];
+        assert_eq!(refused(&set[1..2], &twice), "a rate card was read twice");
+        // Carried balances alone cite nothing and need nothing.
+        assert!(cited_versions(&[]).is_empty());
+        assert_eq!(cited_cards(&[], Vec::new()), Ok(Vec::new()));
     }
 }

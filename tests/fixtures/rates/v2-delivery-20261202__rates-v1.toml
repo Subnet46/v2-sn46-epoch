@@ -1,0 +1,12 @@
+# Rate card version 1 (units per token): the dev kit's numbers, provider costs for every
+# release-one provider (the fixture names deepinfra only) and the dev fake provider.
+version = 1
+model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+price = { prompt = 3300, cached = 66, completion = 13200 }
+payout = { prompt = 3000, cached = 60, completion = 12000 }
+
+[provider_costs]
+deepinfra = { prompt = 2700, cached = 54, completion = 10800 }
+surplus = { prompt = 2700, cached = 54, completion = 10800 }
+openscale = { prompt = 2700, cached = 54, completion = 10800 }
+engy = { prompt = 2700, cached = 54, completion = 10800 }

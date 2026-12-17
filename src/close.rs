@@ -2,12 +2,13 @@
 
 use sn46_chain::ChainClient;
 use sn46_payout::summary::{Context, MinerInput};
-use sn46_types::epoch::Watermarks;
+use sn46_types::epoch::{EpochSummary, Watermarks};
 use sn46_types::ids::{EpochId, Hotkey, Netuid, Network, Uid};
 use sn46_types::units::RateCard;
 
-use crate::inputs::{Work, miner_inputs};
-use crate::store::Store;
+use crate::feed::work_hash;
+use crate::inputs::{Work, cited_cards, cited_versions, miner_inputs};
+use crate::source::{Earlier, EpochSource, Predecessor, Watermark};
 use crate::view::{ChainView, PoolPrice, chain_view};
 use crate::{EpochError, key_of, pay_epoch_of};
 
@@ -26,8 +27,8 @@ pub struct EpochConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Closing {
     pub claim: EpochId,
-    /// The ledger watermark recorded for the claim epoch: its work runs up to here.
-    pub to_seq: u64,
+    /// The watermark recorded for the claim epoch: its work runs up to here.
+    pub watermark: Watermark,
     pub price: PoolPrice,
 }
 
@@ -39,11 +40,14 @@ pub struct CloseFacts {
     pub pay: EpochId,
     pub view: ChainView,
     pub watermarks: Watermarks,
-    /// The previous summary's hash, all zero for the first.
-    pub previous: [u8; 32],
-    /// The previous summary's epoch key, if any.
-    pub previous_key: Option<i64>,
+    /// The summary this close follows, with its settlement: this validator's own, or the
+    /// reference validator's checkpoint. `None` for the first close of a ledger.
+    pub earlier: Option<Earlier>,
+    /// SHA-256 of `work`'s one encoding (`feed::work_hash`), which the summary carries; `None`
+    /// when no work set is recorded for the epoch.
+    pub work_hash: Option<[u8; 32]>,
     pub burn_uid: Uid,
+    /// The rate cards `work` cites, ascending by version, and no others.
     pub rates: Vec<RateCard>,
     pub miners: Vec<MinerInput>,
     /// The settlements the miners' lines were summed from, in journal order: the auditor
@@ -52,6 +56,11 @@ pub struct CloseFacts {
 }
 
 impl CloseFacts {
+    /// How the summary of this close names the one it follows: what its `StoredSummary` holds.
+    pub fn predecessor(&self) -> Option<Predecessor> {
+        self.earlier.as_ref().map(Earlier::predecessor)
+    }
+
     /// The payout core's context for these facts. No top-ups: they stay off (PLAN, P3).
     pub fn context(&self) -> Context<'_> {
         Context {
@@ -59,8 +68,10 @@ impl CloseFacts {
             pay_epoch: self.pay,
             mode: self.view.mode,
             watermarks: self.watermarks,
+            work: self.work_hash,
             top_ups: &[],
-            previous: self.previous,
+            // The previous summary's hash, all zero for the first.
+            previous: self.earlier.as_ref().map_or([0; 32], |earlier| earlier.summary.hash),
             pool: self.view.pool,
             burn_uid: self.burn_uid,
             metagraph: &self.view.metagraph,
@@ -69,50 +80,48 @@ impl CloseFacts {
     }
 }
 
-/// Gathers the facts of the close of `claim`, whose work runs up to the ledger watermark
-/// `to_seq` (recorded for it). Refuses while the previous summary is not settled: its carried
-/// balances are this close's starting point.
-pub async fn gather<C: ChainClient>(
-    store: &Store,
+/// Gathers the facts of the close of `claim`, whose work runs up to its recorded watermark. It
+/// starts where the summary before it ended ([`EpochSource::start`]), never at an orphan
+/// watermark a failed close left behind: that close's work is still unclaimed (signer Codex pass
+/// 1). Refuses while that summary is not settled: its carried balances are this close's starting
+/// point.
+pub async fn gather<S: EpochSource, C: ChainClient>(
+    source: &S,
     chain: &C,
     config: &EpochConfig,
     closing: Closing,
 ) -> Result<CloseFacts, EpochError> {
-    let Closing { claim, to_seq, price } = closing;
+    let Closing { claim, watermark, price } = closing;
     let key = key_of(&claim)?;
-    let earlier = store.summary_before(key).await?;
-    // The lower bound is where the last completed summary ended, never an orphan watermark a
-    // failed close left behind: that close's work is still unclaimed (signer Codex pass 1).
-    let from_seq = match &earlier {
-        Some(summary) => store
-            .watermark_at(summary.key)
-            .await?
-            .ok_or(EpochError::Corrupt("a stored summary without its watermark"))?,
-        None => 0,
+    let earlier = source.start(key).await?;
+    let (from_seq, balances) = match &earlier {
+        Some(earlier) => (earlier.to_seq, earlier.balances()?),
+        None => (0, Vec::new()),
     };
-    let watermarks =
-        Watermarks::new(from_seq, to_seq).ok_or(EpochError::Corrupt("watermarks run backwards"))?;
-    let balances = match &earlier {
-        // A summary with no lines carries nothing and stores no payout lines when settled.
-        Some(summary) if !has_lines(&summary.bytes)? => Vec::new(),
-        Some(summary) if !store.settled(summary.key).await? => return Err(EpochError::Unsettled),
-        Some(summary) => store.balances_after(summary.key).await?,
-        None => Vec::new(),
-    };
-    let work = store.work(from_seq, to_seq).await?;
+    let watermarks = Watermarks::new(from_seq, watermark.to_seq)
+        .ok_or(EpochError::Corrupt("watermarks run backwards"))?;
+    let work = source.work(from_seq, watermark.to_seq).await?;
     let miners = miner_inputs(&work, &balances)?;
     let view = chain_view(chain, config.netuid, claim.end(), price).await?;
     let pay = pay_epoch_of(claim, view.tempo).ok_or(EpochError::Range("pay epoch"))?;
+    // Only the cards this range's work cites: a rebuilt old close reads its own, a close of
+    // carried balances alone reads none.
+    let cards = source.rate_cards(&cited_versions(&work)).await?;
+    let work_hash = if watermark.work_recorded {
+        Some(work_hash(&work).map_err(|_| EpochError::Range("work rows"))?)
+    } else {
+        None
+    };
     let facts = CloseFacts {
         key,
         claim,
         pay,
         view,
         watermarks,
-        previous: earlier.as_ref().map_or([0; 32], |s| s.hash),
-        previous_key: earlier.map(|s| s.key),
+        earlier,
+        work_hash,
         burn_uid: config.burn_uid,
-        rates: store.rate_cards().await?,
+        rates: cited_cards(&work, cards)?,
         miners,
         work,
     };
@@ -120,8 +129,15 @@ pub async fn gather<C: ChainClient>(
     Ok(facts)
 }
 
-fn has_lines(bytes: &[u8]) -> Result<bool, EpochError> {
-    let summary = sn46_types::epoch::EpochSummary::parse(bytes)
+/// The price the stored summary of epoch `key` was signed with, if one is stored: a close run
+/// again (a restart) and the auditor rebuild the same bytes from it, and need no fresh quote.
+pub async fn stored_price<S: EpochSource>(
+    source: &S,
+    key: i64,
+) -> Result<Option<PoolPrice>, EpochError> {
+    let Some(kept) = source.summary_at(key).await? else { return Ok(None) };
+    let summary = EpochSummary::parse(&kept.bytes)
         .map_err(|_| EpochError::Corrupt("a stored summary does not parse"))?;
-    Ok(!summary.miners.is_empty())
+    debug_assert_eq!(kept.key, key, "the summary asked for");
+    Ok(Some(PoolPrice::UnitsPerAlpha(summary.pool.units_per_alpha())))
 }

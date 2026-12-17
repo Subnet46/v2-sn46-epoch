@@ -1,22 +1,33 @@
 //! What an epoch close reads, shared by the signer (which builds a summary from it) and the
 //! auditor (which rebuilds the summary from the same reads and checks the signer's against it).
 //!
-//! - [`store`]: the ledger's settled work between two watermarks, the balances the previous
-//!   settlement carried, the rate cards, and the validator tables (watermarks, summaries, verdicts,
-//!   payouts).
+//! - `boundary` (feature `postgres`): what control's boundary job writes: an epoch's watermark and
+//!   its work set.
+//! - [`source`]: the ledger as one validator sees it ([`source::EpochSource`]): where a close
+//!   starts, the work between two watermarks, the rate cards it cites, and the validator's own
+//!   summaries, verdicts, payout lines and mode A commits. `store` is it over Postgres (feature
+//!   `postgres`, for control: a validator links no database client), [`mem`] in memory.
+//! - [`feed`]: the work set in its one encoding, and the work hash a summary carries.
 //! - [`inputs`]: settled work folded into the payout core's `MinerInput`s, pure.
 //! - [`view`]: the chain at the close block as the payout core needs it: metagraph, pool, mode.
-//! - [`rates`]: rate files (the TOML control loads) read back into `RateCard`s.
+//! - [`rates`]: the one parser of rate files (the TOML control loads and the ledger keeps): the
+//!   card, and control's cost figures beside it.
 //! - [`close`]: all of the above for one close, gathered the same way by signer and auditor.
 //!
 //! The epoch key of the validator tables is the claim epoch's last block: one chain epoch, one
 //! key, the same on every machine.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "postgres")]
+pub mod boundary;
 pub mod close;
 pub mod deploy;
+pub mod feed;
 pub mod inputs;
+pub mod mem;
 pub mod rates;
+pub mod source;
+#[cfg(feature = "postgres")]
 pub mod store;
 pub mod view;
 
@@ -33,17 +44,45 @@ pub enum EpochError {
     Range(&'static str),
     #[error("a stored record does not parse: {0}")]
     Corrupt(&'static str),
+    #[error("a close cites {cited} rate cards, more than one close may")]
+    TooManyCards { cited: usize },
     #[error("rate file: {0}")]
-    Rate(String),
+    Rate(#[from] rates::RateFileError),
     #[error("the metagraph is not a snapshot of a chain: {0}")]
     Metagraph(#[from] sn46_payout::summary::MetagraphError),
     #[error("the previous epoch is not settled yet")]
     Unsettled,
+    #[error("the summary does not follow the start the ledger gives its epoch")]
+    NotTheStart,
+    #[error("other payout lines are stored for this epoch")]
+    OtherPayouts,
+    #[error("the payout lines are not one per line of the validator's summary of the epoch")]
+    NotTheSettlement,
+    #[error("a watermark out of order: epochs are recorded as they end, each once")]
+    WatermarkOrder,
+    #[error("{missed} boundaries to record at once, more than a return after an outage may")]
+    Backlog { missed: usize },
+    #[error("the epoch's work set is not recorded yet")]
+    WorkPending,
+    #[error("a work set would hold settlements another work set holds")]
+    WorkOverlap,
+    #[error("deployment file: {0}")]
+    Deployment(String),
 }
 
+#[cfg(feature = "postgres")]
 impl From<diesel::result::Error> for EpochError {
     fn from(e: diesel::result::Error) -> Self {
-        Self::Ledger(e.to_string())
+        use diesel::result::DatabaseErrorKind::ExclusionViolation;
+        match &e {
+            // The ledger's own check that no settlement is in two work sets (SQLSTATE 23P01).
+            diesel::result::Error::DatabaseError(ExclusionViolation, info)
+                if info.constraint_name() == Some("epoch_work_disjoint") =>
+            {
+                Self::WorkOverlap
+            }
+            _ => Self::Ledger(e.to_string()),
+        }
     }
 }
 
